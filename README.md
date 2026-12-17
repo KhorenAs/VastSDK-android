@@ -25,14 +25,16 @@ demo          phone and TV app with the Apple demos' scenarios
 
 ### Installing
 
-`vast-compose` brings `vast-kit` and `vast-core` with it. Each release is published
-to three places; take whichever suits the host.
+`vast-compose` includes `vast-kit` and `vast-core`. For 0.2.0 see the
+[measurement and migration guide](MEASUREMENT.md) before upgrading.
+The release workflow targets GitHub Packages and JitPack. Maven Central
+availability depends on the separate publication step.
 
 **Maven Central** — nothing to add but the dependency, once the first release is
 there ([PUBLISHING.md](PUBLISHING.md)):
 
 ```kotlin
-implementation("com.kinodaran.vast:vast-compose:0.1.3")
+implementation("com.kinodaran.vast:vast-compose:0.2.0")
 ```
 
 **GitHub Packages** — the same coordinates. GitHub asks for a token with
@@ -55,7 +57,7 @@ maven("https://maven.pkg.github.com/KhorenAs/VastSDK-android") {
 maven("https://jitpack.io")
 
 // build.gradle.kts
-implementation("com.github.KhorenAs.VastSDK-android:vast-compose:v0.1.3")
+implementation("com.github.KhorenAs.VastSDK-android:vast-compose:v0.2.0")
 ```
 
 Requirements: Android 7.0 (API 24) · Media3 1.11 · Jetpack Compose · Kotlin 2.4.
@@ -200,14 +202,23 @@ beacons and one impression. The state is also published as flows — `state`,
 
 ## Measurement
 
-`session.measurement` is where an Open Measurement integration plugs in; the SDK
-parses `<AdVerifications>` and never executes them. With nothing configured,
-every vendor that asked is told `verificationNotExecuted` and every
-`<ViewableImpression>` hears `<ViewUndetermined>`, because that is the truth.
+Set `session.measurement` before loading the ad tag. Implement
+[`VastMeasurementV1`](MEASUREMENT.md) for the playback timeline, real video
+view and controls, per-ad verification reports and viewability results.
+Playback events arrive even when the VAST response contains no tracking URLs.
+The demo's [MockMeasurementAdapter](demo/src/main/kotlin/com/kinodaran/vast/demo/MockMeasurementAdapter.kt)
+logs them alongside the actual beacon dispatches.
+
+The SDK parses `<AdVerifications>` and ships no OM SDK or vendor scripts.
+Without a ready adapter, a shown ad reports `verificationNotExecuted` with
+reason 2. Without a host visibility result it reports `ViewUndetermined` at
+the end. Set `session.measurementReportingEnabled = false` to suppress both.
+See the [integration guide](MEASUREMENT.md) for lifecycle, macros and migration.
 
 ## Delivery and privacy
 
-Beacons go out over `HttpURLConnection`: a 5xx is retried, a 4xx is not, and what
+Verification and viewability outcomes get a single delivery attempt. For other
+beacons, `HttpURLConnection` retries a 5xx, skips retries for a 4xx, and what
 fails is kept in an app-private retry queue and sent again on a later flush,
 across launches. Retries are rationed: one batch of at most 50, at most every 30
 seconds per process, and a beacon that fails five of them is let go. An ad blocker

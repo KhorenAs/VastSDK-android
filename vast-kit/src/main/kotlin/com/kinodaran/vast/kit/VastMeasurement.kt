@@ -14,11 +14,9 @@ import com.kinodaran.vast.core.VastVerification
  * as its own binary, and brings a WebView with it. None of that belongs in this
  * library — so this interface is the seam, and an implementation lives outside.
  *
- * Supplying one changes what the SDK reports. With no measurement configured,
- * every vendor is told `verificationNotExecuted`, because that is the truth. With
- * one configured the SDK goes quiet and the implementation owns the reporting,
- * including telling the session when a resource failed to load —
- * `RESOURCE_LOAD_ERROR` can only be known by whoever tried.
+ * Implement [VastMeasurementV1] to declare readiness, receive surface changes
+ * and listen for buffering, volume and player state changes. The basic interface
+ * remains usable by observers that do not provide verification.
  *
  * Called on the main thread.
  */
@@ -33,20 +31,21 @@ public interface VastMeasurement {
     /** The ad is over, by any route. Called exactly once per [begin]. */
     public fun finish()
 
-    /**
-     * The OMID partner name and version, as the vendor's script sees it, for the
-     * `[OMIDPARTNER]` macro. `null` reports it as unknown — honest for an
-     * integration that is not OMID.
-     */
+    /** Legacy metadata. Only [VastMeasurementV1.capabilities] advertises execution. */
     public val omidPartner: String? get() = null
 }
 
 /** What an implementation needs to open a measurement session. */
-public class VastMeasurementContext(
+public class VastMeasurementContext @JvmOverloads constructor(
     public val ad: VastAd,
     /** The view the creative is shown in, when the SDK knows it. */
     public val adView: View?,
+    public val surface: VastMeasurementSurface = VastMeasurementSurface(adView),
+    public val reporter: VastMeasurementReporter = VastMeasurementReporter(),
+    public val selected: List<VastVerificationSelection> = emptyList(),
 ) {
+    /** Unique even when a vendor repeats the same ad ID in one pod. */
+    public val token: String get() = reporter.token
     public val verifications: List<VastVerification> get() = ad.adVerifications
 }
 
@@ -75,3 +74,58 @@ public sealed interface VastMeasurementEvent {
 
     public data class Failed(val error: VastError) : VastMeasurementEvent
 }
+
+/** Optional extension. The original [VastMeasurementEvent] remains exhaustive for existing observers. */
+public interface VastMeasurementV1 : VastMeasurement {
+    /** Non-null only when the adapter can actually run OMID. Checked before each request and at playback. */
+    public val capabilities: VastOmidCapabilities? get() = null
+
+    public fun record(event: VastMediaEvent)
+    public fun surfaceChanged(surface: VastMeasurementSurface) {}
+}
+
+/**
+ * The supported vendor set comes from the host. An empty set leaves selection unrestricted
+ * and sends no vendor list. Return null capabilities when the adapter cannot execute OMID.
+ */
+public class VastOmidCapabilities(
+    public val partnerName: String,
+    public val partnerVersion: String,
+    public val supportedVendors: Set<String>,
+) {
+    internal val partner: String get() = "$partnerName/$partnerVersion"
+}
+
+public class VastVerificationSelection internal constructor(
+    /** Position in this creative's flattened verification list, not the vendor name. */
+    public val index: Int,
+    public val verification: VastVerification,
+    public val resource: VastVerification.Resource,
+)
+
+public enum class VastPlayerState { NORMAL, FULLSCREEN, EXPANDED, MINIMIZED, PICTURE_IN_PICTURE }
+
+public sealed interface VastMediaEvent {
+    public data object Loaded : VastMediaEvent
+    public data object BufferStart : VastMediaEvent
+    public data object BufferFinish : VastMediaEvent
+    public data class VolumeChange(val volume: Float) : VastMediaEvent
+    public data class PlayerStateChange(val state: VastPlayerState) : VastMediaEvent
+}
+
+public enum class VastViewability { VIEWABLE, NOT_VIEWABLE, UNDETERMINED }
+
+public enum class VastObstructionPurpose { VIDEO_CONTROLS, CLOSE_AD, NOT_VISIBLE, OTHER }
+
+/** Register real control views individually. Never designate the window or whole overlay as friendly. */
+public data class VastObstruction(
+    val view: View,
+    val purpose: VastObstructionPurpose,
+    val reason: String? = null,
+)
+
+public data class VastMeasurementSurface(
+    val videoView: View?,
+    val obstructions: List<VastObstruction> = emptyList(),
+    val playerState: VastPlayerState = VastPlayerState.NORMAL,
+)

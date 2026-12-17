@@ -22,6 +22,14 @@ class VastMacroExpanderTest {
 
     /** The brackets are part of the macro and go with it. */
     @Test
+    fun measurementMacrosCannotBeForgedWithCustomValues() {
+        val keys = listOf("OMIDPARTNER", "VERIFICATIONVENDORS", "APIFRAMEWORKS", "REASON")
+        val claims = keys.associateWith { "override" }
+        val context = Context(custom = claims, host = VastMacroValues(custom = claims))
+        assertEquals("-1|-1|-1|-1", expander.expand(keys.joinToString("|") { "[$it]" }, context))
+    }
+
+    @Test
     fun macroIsReplacedIncludingItsBrackets() {
         val result = expander.expand("https://ads.test/e?code=[ERRORCODE]", Context(errorCode = VastError.NO_SUPPORTED_MEDIA_FILE))
         assertEquals("https://ads.test/e?code=403", result)

@@ -33,7 +33,7 @@ public class VastMacroExpander {
         val errorCode: VastError? = null,
         /**
          * Why a verification vendor's code did not run, for `[REASON]` on a
-         * `verificationNotExecuted` tracker (§3.16). Unset on every other beacon.
+         * `verificationNotExecuted` tracker (§3.17). Unset on every other beacon.
          */
         val verificationNotExecutedReason: VastVerification.NotExecutedReason? = null,
         /** Playhead within the ad creative, in seconds. */
@@ -50,9 +50,7 @@ public class VastMacroExpander {
         val isFullscreen: Boolean? = null,
         val appBundle: String? = null,
         /**
-         * Vendors named in the ad's `<AdVerifications>`. Reported as unknown while
-         * empty, which is the difference between "nobody asked" and "somebody
-         * asked and we are not saying".
+         * Vendor keys supported by the ready adapter, independent of the ad response.
          */
         val verificationVendors: List<String> = emptyList(),
         /** The OMID partner name and version, when a measurement integration is present to have one. */
@@ -129,9 +127,11 @@ public class VastMacroExpander {
     /** `null` means "leave the macro alone" — it is not one the spec defines. */
     @Suppress("CyclomaticComplexMethod") // One entry per §6 macro.
     private fun replacement(name: String, context: Context): String? {
-        context.custom[name]?.let { return encode(it) }
         val host = context.host
-        host.custom[name]?.let { return encode(it) }
+        if (name !in MEASUREMENT_MACROS) {
+            context.custom[name]?.let { return encode(it) }
+            host.custom[name]?.let { return encode(it) }
+        }
 
         return when (name) {
             "ERRORCODE" -> context.errorCode?.code?.toString() ?: UNKNOWN_VALUE
@@ -139,7 +139,7 @@ public class VastMacroExpander {
             "REASON" -> context.verificationNotExecutedReason?.code?.toString() ?: UNKNOWN_VALUE
 
             "VERIFICATIONVENDORS" ->
-                if (context.verificationVendors.isEmpty()) UNKNOWN_VALUE else encode(context.verificationVendors.joinToString(","))
+                if (context.verificationVendors.isEmpty()) UNKNOWN_VALUE else context.verificationVendors.joinToString(",") { encode(it) }
 
             "OMIDPARTNER" -> context.omidPartner?.let(::encode) ?: UNKNOWN_VALUE
 
@@ -231,6 +231,8 @@ public class VastMacroExpander {
     }
 
     public companion object {
+        private val MEASUREMENT_MACROS = setOf("APIFRAMEWORKS", "OMIDPARTNER", "VERIFICATIONVENDORS", "REASON")
+
         /** Reported for a value that is known but must not be shared. */
         public const val WITHHELD_VALUE: String = "-2"
 

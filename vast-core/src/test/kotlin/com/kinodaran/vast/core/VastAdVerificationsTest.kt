@@ -15,6 +15,16 @@ import kotlin.test.assertTrue
  */
 class VastAdVerificationsTest {
 
+    @Test
+    fun onlySecureOmidJavascriptIsSelectedWithBrowserResourcesPreferred() {
+        fun js(url: String, optional: Boolean = false) =
+            VastVerification.Resource(VastVerification.Resource.Kind.JAVA_SCRIPT, url, "OMID", optional)
+        val invalid = listOf(js("http://example.test"), js("https://bad@host.test"), js("https://bad:99999"), js("https://"))
+        assertNull(VastVerification("v", invalid).omidResource)
+        val resources = invalid + js("https://other.test/", optional = true) + js("https://preferred.test/")
+        assertEquals("https://preferred.test/", VastVerification("v", resources).omidResource?.url)
+    }
+
     /** The body of an InLine, with whatever verification markup a test supplies. */
     private fun inLine(version: String = "4.3", verifications: String) = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -206,7 +216,7 @@ class VastAdVerificationsTest {
         )
 
         val verification = ad.adVerifications.first()
-        assertNull(verification.omidResource, "reason 1, not reason 3")
+        assertNull(verification.omidResource, "unsupported resource")
         assertEquals(VastVerification.Resource.Kind.EXECUTABLE, verification.resources.first().kind)
         assertEquals("binary", verification.resources.first().type)
         assertEquals(1, verification.notExecutedTrackers.size)
@@ -292,7 +302,7 @@ class VastAdVerificationsTest {
     private fun reasons(beacons: List<VastBeacon>) =
         beacons.mapNotNull { (it.kind as? VastBeacon.Kind.VerificationNotExecuted)?.reason }
 
-    /** Reason 3: there was a usable resource and nothing was asked to run it. */
+    /** Reason 2: there was a usable resource and nothing was asked to run it. */
     @Test
     fun usableResourceWithNoMeasurementReportsNotExecuted() {
         val ad = firstAd(
@@ -313,7 +323,7 @@ class VastAdVerificationsTest {
         assertEquals(listOf(NotExecutedReason.NOT_EXECUTED), reasons(beacons(ad)))
     }
 
-    /** Reason 1: nothing here could ever have run, measurement or not. */
+    /** Reason 2: nothing here could ever have run, measurement or not. */
     @Test
     fun executableOnlyResourceReportsResourceNotSupported() {
         val ad = firstAd(
@@ -362,7 +372,7 @@ class VastAdVerificationsTest {
             "https://measure.com/ne?r=%5BREASON%5D",
             VastMacroExpander.Context(verificationNotExecutedReason = NotExecutedReason.NOT_EXECUTED),
         )
-        assertEquals("https://measure.com/ne?r=3", expanded)
+        assertEquals("https://measure.com/ne?r=2", expanded)
     }
 
     @Test
@@ -376,7 +386,7 @@ class VastAdVerificationsTest {
             "https://ads.test/t?v=%5BVERIFICATIONVENDORS%5D",
             VastMacroExpander.Context(verificationVendors = listOf("one.com-omid", "two.com")),
         )
-        assertEquals("https://ads.test/t?v=one.com-omid%2Ctwo.com", expanded)
+        assertEquals("https://ads.test/t?v=one.com-omid,two.com", expanded)
     }
 
     @Test

@@ -19,9 +19,8 @@ import java.nio.charset.CodingErrorAction
  * Default transport: a plain `GET` per beacon, concurrently, with one retry —
  * and what fails is kept rather than lost.
  *
- * At-least-once delivery is safe by design: a VAST tracking URI carries its own
- * event identity, so a repeat is de-duplicated by the ad server rather than
- * double-counted. Anything that fails every attempt goes to [VastBeaconQueue],
+ * Verification failures and viewability outcomes get a single attempt. They
+ * never enter the disk queue. Other failures go to [VastBeaconQueue],
  * which persists it and hands it back on a later flush, including after the app
  * has been relaunched — rationed, so a tracker that never answers costs one
  * request per beacon every [VastBeaconQueue.RETRY_INTERVAL_MILLIS] at most, not
@@ -50,7 +49,7 @@ public class VastHttpTransport(
         // much as the queue's ration allows, which is one batch per interval for
         // the whole process, not the whole backlog with every beacon.
         val retries = queue?.takeForRetry().orEmpty()
-        deliver(retries.map { Outgoing(it.url, it) } + beacons.map { Outgoing(it.url, null) })
+        deliver(retries.map { Outgoing(it.url, it) } + beacons.map { Outgoing(it.url, null, it.isMeasurementResult()) })
     }
 
     /** Sends the next retry batch, with no new beacon to carry it — at session start, say. */
@@ -73,8 +72,8 @@ public class VastHttpTransport(
                     // A first send gets its immediate retry; a queued one has had
                     // that already, and one attempt per batch is what keeps a dead
                     // tracker's backlog from doubling every flush.
-                    val attempts = if (beacon.queued == null) maxAttempts else 1
-                    async { if (send(beacon.url, attempts)) null else beacon }
+                    val attempts = if (beacon.queued == null && !beacon.once) maxAttempts else 1
+                    async { if (send(beacon.url, attempts) || beacon.once) null else beacon }
                 }.awaitAll().filterNotNull()
             }
         }
@@ -86,7 +85,13 @@ public class VastHttpTransport(
     }
 
     /** One request to make: `queued` is the entry a retry was taken as, and `null` on a first send. */
-    private class Outgoing(val url: String, val queued: VastBeaconQueue.Entry?)
+    private class Outgoing(val url: String, val queued: VastBeaconQueue.Entry?, val once: Boolean = false)
+
+    private fun VastBeacon.isMeasurementResult(): Boolean = when (kind) {
+        is VastBeacon.Kind.VerificationNotExecuted, VastBeacon.Kind.Viewable, VastBeacon.Kind.NotViewable,
+        VastBeacon.Kind.ViewUndetermined -> true
+        else -> false
+    }
 
     /** @return whether the beacon landed — or can never land, which is the same for the queue. */
     private fun send(url: String, attempts: Int): Boolean {

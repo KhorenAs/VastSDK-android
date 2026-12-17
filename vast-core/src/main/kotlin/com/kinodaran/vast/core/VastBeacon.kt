@@ -24,7 +24,7 @@ public data class VastBeacon(
 
         /**
          * A verification vendor asked to observe this ad and nothing ran its code
-         * (§3.16). Silence would let the vendor count the session as measured, so
+         * (§3.17). Silence would let the vendor count the session as measured, so
          * the reason is reported rather than withheld.
          */
         public data class VerificationNotExecuted(val reason: VastVerification.NotExecutedReason) : Kind
@@ -35,6 +35,10 @@ public data class VastBeacon(
          * would let a buyer treat an unmeasured impression as a measured one.
          */
         public data object ViewUndetermined : Kind
+
+        public data object Viewable : Kind
+
+        public data object NotViewable : Kind
 
         /**
          * `<CustomClick>` (§3.10.3): an interaction the host reported that opens

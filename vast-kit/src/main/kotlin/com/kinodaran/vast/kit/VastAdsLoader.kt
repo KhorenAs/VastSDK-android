@@ -17,6 +17,7 @@ import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ads.AdsLoader
 import androidx.media3.exoplayer.source.ads.AdsMediaSource
@@ -91,16 +92,57 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
      */
     private var midrollAwaitingSeekUs: Long? = null
 
+    // Media3 can render the next member of a pod just before the player transitions to it.
+    // Attribute the frame to its media period. Never move a pending frame across slots.
+    private val frames = object : AnalyticsListener {
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            val id = eventTime.mediaPeriodId ?: return
+            if (!id.isAd || eventTime.timeline.getIndexOfPeriod(id.periodUid) == C.INDEX_UNSET) return
+            if (eventTime.timeline.getPeriodByUid(id.periodUid, period).adsId != adsId) return
+            val slot = slotAt(id.adGroupIndex, id.adIndexInAdGroup) ?: return
+            if (slot.finished) return
+            if (slot === session.currentSlot) session.firstFrame(slot) else slot.pendingFrame = true
+        }
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             sync(naturally = false)
             enterInsertedBreakIfReady()
         }
 
-        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) =
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK && newPosition.positionMs > oldPosition.positionMs) {
+                currentSlot()?.engine?.noteForwardSeek()
+            }
             sync(naturally = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION)
+        }
 
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = session.notePlayback(playWhenReady)
+        override fun onRenderedFirstFrame() {
+            if (player !is ExoPlayer) currentSlot()?.let { session.firstFrame(it) }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val slot = currentSlot() ?: return
+            if (playbackState == Player.STATE_READY) session.slotPrepared(slot)
+            if (slot.rendered) slot.measurement?.buffering(playbackState == Player.STATE_BUFFERING)
+        }
+
+        override fun onVolumeChanged(volume: Float) {
+            currentSlot()?.measurement?.changeVolume(volume)
+        }
+
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            currentSlot()?.let { session.slotFailed(it, VastError.MEDIA_FILE_DISPLAY_PROBLEM) }
+        }
+
+        private fun currentSlot(): VastAdSlot? = player?.let { slotAt(it) }?.takeIf { it === session.currentSlot && !it.finished }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                session.notePlayback(playWhenReady)
+            }
+        }
 
         /**
          * A creative plays at normal speed or not at all. Watched time is measured
@@ -182,6 +224,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
 
     override fun stop(adsMediaSource: AdsMediaSource, eventListener: AdsLoader.EventListener) {
         if (source !== adsMediaSource) return
+        (player as? ExoPlayer)?.removeAnalyticsListener(frames)
         player?.removeListener(playerListener)
         session.attach(null)
         player = null
@@ -190,6 +233,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     }
 
     override fun release() {
+        (player as? ExoPlayer)?.removeAnalyticsListener(frames)
         player?.removeListener(playerListener)
         session.attach(null)
         player = null
@@ -200,10 +244,12 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     }
 
     override fun handlePrepareComplete(adsMediaSource: AdsMediaSource, adGroupIndex: Int, adIndexInAdGroup: Int) {
+        if (source !== adsMediaSource) return
         slotAt(adGroupIndex, adIndexInAdGroup)?.let(session::slotPrepared)
     }
 
     override fun handlePrepareError(adsMediaSource: AdsMediaSource, adGroupIndex: Int, adIndexInAdGroup: Int, exception: IOException) {
+        if (source !== adsMediaSource) return
         val slot = slotAt(adGroupIndex, adIndexInAdGroup) ?: return
         val slots = breaks[slot.groupTimeUs] ?: return
         session.slotFailed(slot, errorFor(exception))
@@ -331,11 +377,13 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     // MARK: - The break in progress
 
     private fun attach(player: Player, adsMediaSource: AdsMediaSource, eventListener: AdsLoader.EventListener) {
+        (this.player as? ExoPlayer)?.removeAnalyticsListener(frames)
         this.player?.removeListener(playerListener)
         this.player = player
         this.source = adsMediaSource
         this.eventListener = eventListener
         player.addListener(playerListener)
+        (player as? ExoPlayer)?.addAnalyticsListener(frames)
         session.attach(breakPlayer)
     }
 
@@ -344,6 +392,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         resolution = null
         adsId = null
         adPlaybackState = null
+        playing?.let { session.closeMeasurement(it) }
         breaks.clear()
         openBreaks.clear()
         playing = null
@@ -402,6 +451,9 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         }
         val total = breaks[slot.groupTimeUs]?.size ?: 1
         session.slotStarted(slot, total, VastPlayerClock(player, { slotAt(it) === slot }, clockOf(player)))
+        if (player.playbackState == Player.STATE_READY) session.slotPrepared(slot)
+        if (player.isCommandAvailable(Player.COMMAND_GET_VOLUME)) slot.measurement?.changeVolume(player.volume)
+        if (slot.pendingFrame) session.firstFrame(slot)
     }
 
     /**
@@ -525,9 +577,8 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
  * Routes ad insertion for every `MediaItem` with an `AdsConfiguration` through
  * [session]'s loader.
  *
- * No ad view is given to Media3: the SDK draws its UI with `VastAdSurface`, and
- * nothing in it measures a view. An Open Measurement adapter, which would, can
- * be handed one through `setLocalAdInsertionComponents` directly.
+ * Bind the actual video with [VastAdSession.bindMeasurementSurface]. The
+ * Media3 overlay provider is not the video surface.
  */
 @OptIn(UnstableApi::class)
 public fun DefaultMediaSourceFactory.withVastAds(session: VastAdSession): DefaultMediaSourceFactory =

@@ -12,8 +12,9 @@ values the host chose to supply — nothing the SDK found out by itself.
 
 | Request | Sent to | Carries |
 |---|---|---|
-| The ad tag | The URL the host put in the `AdsConfiguration`, then each `VASTAdTagURI` the responses redirect to | Whatever the host put in the URL |
+| The ad tag | The URL the host put in the `AdsConfiguration`, then each `VASTAdTagURI` the responses redirect to | Host parameters and requested macros, including available measurement capabilities |
 | Tracking beacons — impression, quartiles, clicks, errors | The URIs in the response's `<Impression>`, `<Tracking>`, `<Error>`, `<ClickTracking>` and the like | The §6 macros the ad server asked for (below) |
+| Verification failure and viewability outcomes | The corresponding URLs in the ad | The requested macros, including a reason code for a failed verification |
 | The creative | The `<MediaFile>` URL the SDK chose | Nothing beyond the request itself |
 
 Every one of these goes to a server the ad response names. The SDK adds no
@@ -54,9 +55,17 @@ it was given — it is already base64url, and encoding it again would corrupt it
 `[REGULATIONS]` names the regimes that apply (`gdpr`, `coppa`). Deciding either is
 the host's: the SDK has no way to know where the viewer is or what they agreed to.
 
+The host controls [measurement](MEASUREMENT.md). A ready adapter can supply
+a partner name, version and supported vendor keys for requests that ask for
+them. The library includes no vendor scripts. Review any external adapter's
+own data use independently. Set `measurementReportingEnabled` to `false`
+before loading a tag if measurement is prohibited. This also stops new
+measurement results mid-ad. It leaves playback tracking enabled.
+
 ## What is stored on the device
 
-One file, and only for retries: beacons that could not be delivered, held in
+The default transport excludes verification failure and viewability outcome
+requests from retries and local storage. Other beacons may use one file for retries: beacons that could not be delivered, held in
 `noBackupFilesDir/vast-pending-beacons.tsv` and sent again on a later flush.
 
 - **Contents:** each failed beacon's URL with its macros already expanded, so it

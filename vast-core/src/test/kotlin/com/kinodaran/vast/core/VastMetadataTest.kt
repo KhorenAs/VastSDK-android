@@ -78,7 +78,7 @@ class VastMetadataTest {
         assertNull(ad(inLine = """<ViewableImpression id="vi-1"></ViewableImpression>""").viewableImpression)
     }
 
-    /** The only outcome this player can honestly claim, and it goes out with the impression. */
+    /** Without a host result, wait until the end to report undetermined. */
     @Test
     fun viewUndeterminedIsReportedWhenNothingCanMeasure() {
         val ad = ad(
@@ -89,8 +89,10 @@ class VastMetadataTest {
             </ViewableImpression>
             """,
         )
-        val fired = VastTrackingEngine(ad, duration = 20.0, measurementWillRun = false)
-            .advance(VastTick(adTime = 0.0, duration = 20.0, rate = 1f, wallClock = 0.0))
+        val engine = VastTrackingEngine(ad, duration = 20.0, measurementWillRun = false)
+        val start = engine.advance(VastTick(adTime = 0.0, duration = 20.0, rate = 1f, wallClock = 0.0))
+        assertFalse(start.any { it.kind == VastBeacon.Kind.ViewUndetermined })
+        val fired = engine.userDidSkip()
 
         assertTrue(fired.any { it.kind == VastBeacon.Kind.ViewUndetermined }, "the response asked about viewability and heard nothing back")
         assertFalse(fired.any { it.url.lastPathComponent == "viewable" }, "a player that cannot measure viewability must not claim it")

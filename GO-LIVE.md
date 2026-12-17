@@ -5,10 +5,9 @@ road rather than by effort. The plan lives in the
 [issues](https://github.com/KhorenAs/VastSDK-android/issues); this is the view of
 it that matters on release day.
 
-State: `./gradlew build` passes 222 tests — 172 in `vast-core`, ported from
-VastSDK-apple against the same fixtures, and 50 in `vast-kit`: whole breaks in a
-real ExoPlayer under Robolectric, the session's own decisions against a scripted
-player, and beacon delivery against a local server — with no lint or detekt findings. The demo
+Run `./gradlew build` for core fixtures, Media3 breaks under Robolectric,
+measurement and lifecycle regressions, local HTTP delivery, lint, detekt and
+the core API check. The demo
 has been run on an API 36 phone emulator and an API 36 Android TV emulator,
 including a minified release build. Its debug build hands what each closed player
 screen released to LeakCanary, and 20 open and close cycles leave nothing behind.
@@ -26,10 +25,10 @@ Picture, how a remote's keys arrive. Pixel, Samsung and Xiaomi, API 24 to 37. (#
 
 ## Blockers only for programmatic demand
 
-**3. No Open Measurement adapter.** `VastMeasurement` is the seam and it is
-deliberately empty, so every vendor hears `verificationNotExecuted`. The honest
-answer, and incompatible with selling against a viewability contract. Needs the
-IAB OM SDK licence first; open on Apple platforms too. (#26)
+**3. Validate the host measurement adapter.** The public library exposes
+[`VastMeasurementV1`](MEASUREMENT.md) and the demo shows a local observer.
+A host selling measured inventory must supply its own licensed adapter,
+bind real views and validate execution with its measurement providers. (#26)
 
 ## Important, not blocking
 

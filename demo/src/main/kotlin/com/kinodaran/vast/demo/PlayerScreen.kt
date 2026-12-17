@@ -83,6 +83,7 @@ fun PlayerScreen(scenario: DemoScenario, onClose: () -> Unit) {
         VastAdSession(context, configuration).apply {
             isHiddenUi.value = scenario.hostDrawsUi
             listener = DemoListener(log)
+            measurement = MockMeasurementAdapter { log += "  measured $it" }
         }
     }
     val player = remember(scenario.id) {

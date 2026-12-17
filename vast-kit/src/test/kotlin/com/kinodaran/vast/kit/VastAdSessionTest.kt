@@ -70,6 +70,24 @@ class VastAdSessionTest {
         }
     }
 
+    @Test
+    fun aUserPauseDuringTheFinalHalfSecondCanResume() {
+        val session = session()
+        val slot = slot("late")
+        val clock = ScriptedClock()
+        session.slotStarted(slot, 1, clock)
+        session.firstFrame(slot)
+        clock.play(from = 0.0, to = 9.6)
+        session.pause()
+        assertEquals(VastAdState.Paused, session.state.value)
+        session.resume()
+        assertTrue(player.playWhenReady)
+        assertEquals(VastAdState.Playing, session.state.value)
+        clock.play(from = 9.6, to = 10.0)
+        session.slotLeft(slot, naturally = true)
+        assertEquals(VastAdOutcome.Completed, slot.outcome)
+    }
+
     // MARK: - Holds
 
     /**
@@ -201,23 +219,21 @@ class VastAdSessionTest {
         assertTrue("finished a1 failed 402" in events, events.toString())
     }
 
-    /** The last frames of a creative already watched through are its end, not a failure. */
     @Test
-    fun aStallAfterTheCreativeWasWatchedThroughIsItsEnd() {
+    fun aLateStallIsNotAnEndSignal() {
         val session = session()
         val stalled = slot("a1")
         val clock = ScriptedClock()
         session.slotStarted(stalled, 1, clock)
-        // Past the completion threshold, short of where the engine would finish on its own.
+        session.firstFrame(stalled)
         val watchedThrough = 10.0 * VastTrackingEngine.COMPLETION_THRESHOLD + 0.02
         clock.play(from = 0.0, to = watchedThrough)
         assertTrue("complete" !in reported)
         clock.stick(at = watchedThrough, forSeconds = VastAdSession.STALL_TIMEOUT_SECONDS + 1)
 
-        assertTrue("complete" in reported, reported.toString())
-        assertTrue(reported.none { it.startsWith("error") }, reported.toString())
-        assertTrue(events.none { it.startsWith("failed") }, events.toString())
-        assertTrue("finished a1 completed" in events, events.toString())
+        assertTrue("complete" !in reported, reported.toString())
+        assertTrue("error 402" in reported)
+        assertTrue("finished a1 failed 402" in events, events.toString())
     }
 
     // MARK: - Harness
@@ -341,6 +357,8 @@ class VastAdSessionTest {
         is VastBeacon.Kind.Error -> "error ${kind.error.code}"
         is VastBeacon.Kind.VerificationNotExecuted -> "verificationNotExecuted"
         VastBeacon.Kind.ViewUndetermined -> "viewUndetermined"
+        VastBeacon.Kind.Viewable -> "viewable"
+        VastBeacon.Kind.NotViewable -> "notViewable"
         VastBeacon.Kind.CustomClick -> "customClick"
     }
 

@@ -1,7 +1,12 @@
 package com.kinodaran.vast.core
 
+import java.net.URI
+import java.net.URISyntaxException
+
+private const val MAX_PORT = 65_535
+
 /**
- * One `<Verification>` from `<AdVerifications>` (§3.16): a measurement vendor
+ * One `<Verification>` from `<AdVerifications>` (§3.17): a measurement vendor
  * asking to observe this ad.
  *
  * The SDK parses these and hands them over; it never executes them. Running
@@ -28,10 +33,10 @@ public data class VastVerification(
      *
      * `null` means nothing here is executable by an OMID host — an
      * `<ExecutableResource>`, or a JavaScript resource for some other framework.
-     * That distinction is what separates [NotExecutedReason.RESOURCE_NOT_SUPPORTED]
-     * from [NotExecutedReason.NOT_EXECUTED] when reporting.
+     * Prefer browser resources for integrations using an Android WebView (§3.17.1).
      */
-    val omidResource: Resource? get() = resources.firstOrNull { it.kind == Resource.Kind.JAVA_SCRIPT && it.isOmid }
+    val omidResource: Resource?
+        get() = resources.filter { it.kind == Resource.Kind.JAVA_SCRIPT && it.isOmid && it.secureUrl }.minByOrNull { it.browserOptional }
 
     /** One `<JavaScriptResource>` or `<ExecutableResource>`. */
     public data class Resource(
@@ -41,7 +46,7 @@ public data class VastVerification(
         val apiFramework: String? = null,
         /**
          * `<JavaScriptResource browserOptional>`: whether the script can run
-         * outside a browser context. Defaults to false per §3.16.
+         * outside a browser context. Defaults to false per §3.17.
          */
         val browserOptional: Boolean = false,
         /** `<ExecutableResource type>`, e.g. a platform identifier. */
@@ -49,6 +54,14 @@ public data class VastVerification(
     ) {
         /** Ad servers are inconsistent about the case of `omid`. */
         val isOmid: Boolean get() = apiFramework?.lowercase() == "omid"
+
+        internal val secureUrl: Boolean get() = try {
+            val uri = URI(url)
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() && uri.rawUserInfo == null &&
+                (uri.port == -1 || uri.port in 1..MAX_PORT)
+        } catch (_: URISyntaxException) {
+            false
+        }
 
         public enum class Kind {
             JAVA_SCRIPT,
@@ -62,7 +75,7 @@ public data class VastVerification(
     }
 
     /**
-     * Why a vendor's code did not run, as the values §3.16 defines for the
+     * Why a vendor's code did not run, as the values §3.17 defines for the
      * `verificationNotExecuted` tracker's `[REASON]` macro.
      */
     public enum class NotExecutedReason(public val code: Int) {
@@ -70,18 +83,21 @@ public data class VastVerification(
          * No resource this host could ever execute — executable-only, or a
          * JavaScript resource for a framework other than OMID.
          */
-        RESOURCE_NOT_SUPPORTED(1),
+        RESOURCE_NOT_SUPPORTED(2),
 
         /**
          * A usable resource that failed to load or timed out. Only whoever tried
          * to load it knows this, so the SDK never reports it on its own.
          */
-        RESOURCE_LOAD_ERROR(2),
+        RESOURCE_LOAD_ERROR(3),
 
         /**
          * A usable resource that nothing was asked to run — no measurement
          * integration is configured.
          */
-        NOT_EXECUTED(3),
+        NOT_EXECUTED(2),
+
+        /** The publisher explicitly refused the resource. */
+        RESOURCE_REJECTED(1),
     }
 }

@@ -3,7 +3,6 @@ package com.kinodaran.vast.core
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -273,40 +272,20 @@ class VastTrackingEngineTest {
 
     // MARK: - The end of the creative
 
-    /**
-     * What the engine cuts off the end of a creative is bounded by one tick, not by
-     * a fraction of the running time.
-     */
     @Test
-    fun theCutAtTheEndIsWithinOneTickWhateverTheDuration() {
-        val interval = 0.2
-
-        for (duration in listOf(10.0, 30.0, 60.0)) {
-            val engine = VastTrackingEngine(makeAd(duration = duration), duration = duration)
-            var completedAt: Double? = null
-            var time = 0.0
-
-            while (time <= duration && completedAt == null) {
-                val fired = engine.advance(VastTick(adTime = time, duration = duration, rate = 1f, wallClock = time))
-                if (fired.any { it.label == "complete" }) completedAt = time
-                time += interval
+    fun standalonePlaybackMustReachFullDuration() {
+        for (duration in listOf(10, 30, 60)) {
+            val engine = VastTrackingEngine(makeAd(), duration = duration.toDouble())
+            for (step in 0 until duration * 5) {
+                val time = step / 5.0
+                assertFalse(engine.advance(tick(time, time)).any { it.label == "complete" })
             }
-
-            assertNotNull(completedAt, "a ${duration.toInt()}s creative never completed")
-            assertTrue(
-                duration - completedAt <= interval + 0.001,
-                "a ${duration.toInt()}s creative lost more than one tick of its ending",
-            )
+            assertEquals(listOf("complete"), engine.advance(tick(duration.toDouble(), duration.toDouble())).map { it.label })
         }
     }
 
-    /**
-     * A creative that stalls *after* being watched through is finished, not
-     * broken. Reporting 402 for its last frames would tell the ad server that a
-     * delivered impression had failed.
-     */
     @Test
-    fun aStallPastTheWatchedThresholdCompletesRatherThanFailing() {
+    fun aStallPastTheWatchedThresholdDoesNotComplete() {
         val engine = VastTrackingEngine(makeAd(duration = 30.0), duration = 30.0)
         engine.advance(tick(0.0, 0.0))
         for (second in 1..29) engine.advance(tick(second.toDouble(), second.toDouble()))
@@ -315,8 +294,8 @@ class VastTrackingEngineTest {
         assertFalse(engine.isFinished)
 
         val beacons = engine.playbackDidStall().map { it.label }
-        assertTrue("complete" in beacons, "29.5 of 30 seconds is a watched creative")
-        assertFalse("error 402" in beacons)
+        assertFalse("complete" in beacons)
+        assertTrue("error 402" in beacons)
         assertTrue(engine.isFinished)
     }
 
@@ -329,6 +308,38 @@ class VastTrackingEngineTest {
         assertEquals(listOf("error 402"), engine.playbackDidStall().map { it.label })
         assertTrue(engine.isFinished)
     }
+
+    @Test
+    fun lateJumpFromNinetySevenPercentCannotProduceAClockOrPlayerCompletion() {
+        val engine = VastTrackingEngine(makeAd(20.0), duration = 20.0)
+        engine.play(seconds(through = 19))
+        engine.advance(tick(19.4, 19.4))
+        assertFalse(engine.completed)
+        assertFalse(engine.advance(tick(20.0, 19.41)).any { it.label == "complete" })
+        assertEquals(listOf("error 405"), engine.playbackDidReachEnd().map { it.label })
+        assertFalse(engine.completed)
+    }
+
+    @Test
+    fun twoSecondAdWithLastSampleAtOnePointEightTwoNeedsANaturalEnd() {
+        fun sampled(): VastTrackingEngine {
+            val engine = VastTrackingEngine(makeAd(duration = 2.0), duration = 2.0)
+            engine.bindPlayer {}
+            engine.firstFrameRendered()
+            for (step in 0..9) {
+                val time = 0.02 + step * 0.2
+                engine.advance(VastTick(adTime = time, duration = 2.0, rate = 1f, wallClock = time))
+            }
+            assertEquals(1.82, engine.watched, 0.001)
+            assertFalse(engine.completed)
+            return engine
+        }
+        assertEquals(listOf("complete"), sampled().playbackDidReachEnd().map { it.label })
+        assertEquals(listOf("error 405"), sampled().apply { noteForwardSeek() }.playbackDidReachEnd().map { it.label })
+        assertEquals(listOf("error 402"), sampled().playbackDidStall().map { it.label })
+        assertEquals(listOf("skip"), sampled().userDidSkip().map { it.label })
+    }
+
     @Test
     fun aShortCreativeCannotSelfCompleteBeforeItsWatchedThreshold() {
         val engine = VastTrackingEngine(makeAd(duration = 2.0), duration = 2.0)
@@ -338,7 +349,8 @@ class VastTrackingEngineTest {
             assertFalse(fired.any { it.label == "complete" }, "1.8 seconds is below the 97% completion threshold")
         }
         val fired = engine.advance(VastTick(adTime = 1.96, duration = 2.0, rate = 1f, wallClock = 1.96))
-        assertEquals(1, fired.count { it.label == "complete" })
+        assertFalse(fired.any { it.label == "complete" })
+        assertEquals(listOf("complete"), engine.playbackDidReachEnd().map { it.label })
         assertTrue(engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD)
         assertTrue(engine.playbackDidReachEnd().isEmpty())
     }

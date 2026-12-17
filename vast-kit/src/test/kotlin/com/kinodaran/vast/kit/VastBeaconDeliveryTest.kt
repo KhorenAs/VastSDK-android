@@ -303,6 +303,20 @@ class VastBeaconDeliveryTest {
         assertEquals(listOf("/old"), server.requested.toList())
     }
 
+    @Test
+    fun measurementResultsAreNeverRetriedOrQueued() = runBlocking {
+        server.status = 503
+        val kinds = listOf(
+            VastBeacon.Kind.VerificationNotExecuted(com.kinodaran.vast.core.VastVerification.NotExecutedReason.RESOURCE_LOAD_ERROR),
+            VastBeacon.Kind.Viewable, VastBeacon.Kind.NotViewable, VastBeacon.Kind.ViewUndetermined,
+        )
+        VastHttpTransport(queue, maxAttempts = 2).fire(kinds.mapIndexed { index, kind ->
+            VastBeacon(kind, server.url("result$index"), "ad")
+        })
+        assertEquals(kinds.indices.map { "/result$it" }, server.requested.sorted())
+        assertEquals(0, queue.count())
+    }
+
     // MARK: - The loader
 
     @Test

@@ -2,13 +2,13 @@ package com.kinodaran.vast.kit
 
 import android.content.Context
 import android.net.Uri
+import android.view.View
 import androidx.core.app.OnPictureInPictureModeChangedProvider
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.media3.common.Player
 import com.kinodaran.vast.core.VastAd
 import com.kinodaran.vast.core.VastBeacon
@@ -90,21 +90,7 @@ public class VastAdSession internal constructor(
 
         companion object {
             fun of(context: Context, configuration: VastConfiguration): Environment {
-                val application = context.applicationContext
-                val transport = configuration.transport ?: VastHttpTransport(VastBeaconQueue.shared(application))
-                return Environment(
-                    transport = transport,
-                    loader = configuration.loader ?: VastHttpLoader(),
-                    appBundle = application.packageName,
-                    screenSize = {
-                        val metrics = application.resources.displayMetrics
-                        VastMacroExpander.Size(metrics.widthPixels, metrics.heightPixels)
-                    },
-                    uptimeSeconds = { android.os.SystemClock.elapsedRealtime() / 1000.0 },
-                    isTelevision = application.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK),
-                    appLifecycle = ProcessLifecycleOwner.get().lifecycle,
-                    nowPlayingTitle = application.getString(R.string.vast_nowplaying_title),
-                )
+                return androidEnvironment(context, configuration)
             }
         }
     }
@@ -175,11 +161,50 @@ public class VastAdSession internal constructor(
      */
     public var measurement: VastMeasurement? = null
 
+    /** Disable both verification and viewability URLs if external reporting is prohibited. */
+    public var measurementReportingEnabled: Boolean = true
+        set(value) {
+            field = value
+            if (!value) activeSlot?.let { closeMeasurement(it) }
+        }
+
+    /** Capture per creative. Old reporters cannot affect subsequent ads. */
+    public val measurementReporter: VastMeasurementReporter? get() = activeSlot?.measurement?.reporter
+    private val bindings = MeasurementBindings { activeSlot?.measurement?.changeSurface(it) }
+
+    /** Bind the actual video view. Closing an old binding cannot remove a newer surface. */
+    public fun bindMeasurementSurface(view: View?, controls: List<VastObstruction> = emptyList()): AutoCloseable =
+        bindings.bind(view, controls)
+
+    public fun notePlayerState(state: VastPlayerState) {
+        bindings.setState(state)
+    }
+
+    private fun capabilities(slot: VastAdSlot?): VastOmidCapabilities? = when {
+        !measurementReportingEnabled -> null
+        slot != null -> slot.measurement?.capabilities
+        else -> measurement.readyCapabilities()
+    }
+
     /** The Media3 `AdsLoader` that inserts this session's break into the host's player. */
     public val adsLoader: VastAdsLoader = VastAdsLoader(this)
 
     private val resolver = VastTagResolver(
-        loader = environment.loader,
+        loader = object : VastResourceLoader {
+            override suspend fun loadVast(url: String, timeoutSeconds: Double): String {
+                val ready = capabilities(null)
+                val context = VastMacroExpander.Context(
+                    verificationVendors = ready?.supportedVendors?.toList().orEmpty(),
+                    omidPartner = ready?.partner, executesOmid = ready != null,
+                )
+                // Only expand measurement markers on tag and wrapper requests.
+                // Other query bytes may be signed or carry host-only values.
+                val target = REQUEST_MEASUREMENT.replace(url) { match ->
+                    macros.expand("[" + match.groupValues[1] + "]", context)
+                }
+                return environment.loader.loadVast(target, timeoutSeconds)
+            }
+        },
         maxDepth = configuration.maxWrapperDepth,
         timeoutSeconds = configuration.wrapperTimeoutSeconds,
     )
@@ -299,6 +324,7 @@ public class VastAdSession internal constructor(
     public fun notePictureInPicture(isActive: Boolean) {
         if (mutableInPictureInPicture.value == isActive) return
         mutableInPictureInPicture.value = isActive
+        bindings.setPictureInPicture(isActive)
         listener?.onPictureInPictureChanged(isActive)
         applyPictureInPicturePolicy()
     }
@@ -346,9 +372,11 @@ public class VastAdSession internal constructor(
      */
     public fun click(): String? {
         val slot = activeSlot ?: return null
+        val destination = slot.ad.linear.clickThrough ?: return null
+        slot.measurement?.event(VastBeacon.Kind.ClickTracking, slot.engine.duration, false)
         send(slot.ad.linear.clickTracking.map { VastBeacon(VastBeacon.Kind.ClickTracking, it, slot.ad.id) }, slot)
         breakPlayer?.onAdClicked()
-        return slot.ad.linear.clickThrough
+        return destination
     }
 
     /**
@@ -370,6 +398,13 @@ public class VastAdSession internal constructor(
      */
     public fun report(event: VastTrackingEvent) {
         val slot = activeSlot ?: return
+        when (event) {
+            VastTrackingEvent.PLAYER_EXPAND, VastTrackingEvent.EXPAND -> notePlayerState(VastPlayerState.EXPANDED)
+            VastTrackingEvent.FULLSCREEN -> notePlayerState(VastPlayerState.FULLSCREEN)
+            VastTrackingEvent.PLAYER_COLLAPSE, VastTrackingEvent.COLLAPSE,
+            VastTrackingEvent.EXIT_FULLSCREEN -> notePlayerState(VastPlayerState.NORMAL)
+            else -> Unit
+        }
         send(slot.engine.report(event), slot)
     }
 
@@ -389,7 +424,8 @@ public class VastAdSession internal constructor(
         reason: VastVerification.NotExecutedReason = VastVerification.NotExecutedReason.RESOURCE_LOAD_ERROR,
     ) {
         val slot = activeSlot ?: return
-        send(verification.notExecutedTrackers.map { VastBeacon(VastBeacon.Kind.VerificationNotExecuted(reason), it, slot.ad.id) }, slot)
+        val index = slot.ad.adVerifications.indexOfFirst { it === verification }
+        slot.measurement?.failure(index, reason)
     }
 
     /**
@@ -454,6 +490,8 @@ public class VastAdSession internal constructor(
     /** Ends the session: the break in progress, the player listener, and every coroutine. */
     public fun release() {
         stopTicking()
+        activeSlot?.let { closeMeasurement(it) }
+        bindings.clear()
         environment.appLifecycle?.removeObserver(appVisibility)
         adsLoader.release()
         scope.cancel()
@@ -549,7 +587,7 @@ public class VastAdSession internal constructor(
             failUnplayed(ad, VastError.NO_SUPPORTED_MEDIA_FILE)
             return null
         }
-        return VastAdSlot(index, ad, file, VastTrackingEngine(ad, measurementWillRun = measurement != null))
+        return VastAdSlot(index, ad, file, VastTrackingEngine(ad))
     }
 
     /** §3.3.1: a failed pod member is replaced by an unplayed stand-alone ad, if the response had one. */
@@ -562,7 +600,7 @@ public class VastAdSession internal constructor(
     }
 
     private fun failUnplayed(ad: VastAd, error: VastError) {
-        val engine = VastTrackingEngine(ad, measurementWillRun = measurement != null)
+        val engine = VastTrackingEngine(ad)
         send(engine.fail(error), null, ad)
         listener?.onAdFailed(error, ad)
     }
@@ -592,11 +630,39 @@ public class VastAdSession internal constructor(
         breakPlayer = player
     }
 
-    /** Media3 prepared the creative: it is ready, which is what `loaded` means (§3.14.1). */
+    /** Preloading is not a measurement session. Queue readiness until this slot is active. */
     internal fun slotPrepared(slot: VastAdSlot) {
-        if (slot.loadedReported) return
+        if (slot.finished || slot.loadedReported) return
+        slot.prepared = true
+        if (activeSlot !== slot) return
         slot.loadedReported = true
         send(slot.engine.creativeDidLoad(), slot)
+    }
+
+    internal fun firstFrame(slot: VastAdSlot) {
+        if (slot !== activeSlot || slot.finished || slot.rendered) return
+        slotPrepared(slot)
+        slot.rendered = true
+        send(slot.engine.firstFrameRendered(), slot)
+    }
+
+    private fun beginMeasurement(slot: VastAdSlot) {
+        slot.engine.bindPlayer { kind ->
+            slot.measurement?.event(kind, slot.engine.duration, lastTick?.isMuted ?: false)
+        }
+        if (measurementReportingEnabled) {
+            val owner = AdMeasurement(slot.ad, measurement) { results ->
+                if (measurementReportingEnabled && activeSlot === slot) send(results, slot)
+            }
+            slot.measurement = owner
+            owner.begin(bindings.surface)
+        }
+        if (slot.prepared) slotPrepared(slot)
+    }
+
+    internal fun closeMeasurement(slot: VastAdSlot) {
+        slot.measurement?.finish()
+        slot.measurement = null
     }
 
     /** Media3 could not prepare the creative. */
@@ -619,13 +685,15 @@ public class VastAdSession internal constructor(
             // plays, and that one can fail first.
             holds.clear()
             listener?.onAdFinished(slot.ad, outcome)
-            measurement?.finish()
+            closeMeasurement(slot)
             activeSlot = null
         }
     }
 
     /** The player is now showing this creative. */
     internal fun slotStarted(slot: VastAdSlot, total: Int, clock: VastClock) {
+        if (slot.finished || activeSlot === slot) return
+        activeSlot?.let { closeMeasurement(it) }
         activeSlot = slot
         compliance.reset()
         mutableCurrentAd.value = slot.ad
@@ -636,13 +704,12 @@ public class VastAdSession internal constructor(
         // it buffers, instead of showing 0s.
         mutableRemainingTime.value = slot.ad.linear.duration
         lastTick = null
-        slotPrepared(slot)
 
         mutableState.value = VastAdState.Playing
         compliance.verifyClickPath(slot.ad)
         // Before the impression: a measurement session has to exist for the
         // impression it is being asked to attest to.
-        measurement?.begin(VastMeasurementContext(slot.ad, adView = null))
+        beginMeasurement(slot)
         listener?.onAdStarted(slot.ad, mutableAdPosition.value)
         if (!environment.isAppVisible()) hold(Hold.OFF_SCREEN)
         if (mutableInPictureInPicture.value) applyPictureInPicturePolicy()
@@ -674,9 +741,6 @@ public class VastAdSession internal constructor(
                     return@collect
                 }
 
-                // Finished by coverage: the engine has reported `complete`. The
-                // player plays the last frames on its own and moves on; nothing
-                // further needs a tick.
                 if (slot.engine.isFinished) stopTicking()
             }
         }
@@ -730,31 +794,19 @@ public class VastAdSession internal constructor(
             return
         }
         if (mutableState.value != VastAdState.Playing) return
-        // The creative running out stops the player like anything else does, and
-        // `pause` after `complete` is a sequence no ad server should be sent.
-        if (slot.engine.isFinished || mutableRemainingTime.value <= END_OF_CREATIVE_MARGIN_SECONDS) return
+        // Media3 reports an end-of-item stop separately. A user pause must
+        // still be resumable while the final fraction of the creative plays.
+        if (slot.engine.isFinished) return
         send(slot.engine.report(VastTrackingEvent.PAUSE), slot)
         mutableState.value = VastAdState.Paused
     }
 
-    /**
-     * The playhead stuck while the player claimed to be playing. A creative
-     * already watched through counts as complete — the engine says so — and
-     * anything else is a 402, which the host hears whether or not the response
-     * gave an `<Error>` URI to tell, and which is the outcome the break reports.
-     */
+    /** A stall is not an end-of-item callback, even in the last few frames. */
     private fun stall(slot: VastAdSlot) {
         stopTicking()
-        val engine = slot.engine
-        val watchedThrough = engine.duration > 0 && engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD
-        send(engine.playbackDidStall(), slot)
-        if (!watchedThrough) {
-            // The engine has finished the creative by failing it, so without this
-            // the outcome would fall through to "finished short of the end": 405,
-            // for an ad the server and the listener were both told was a 402.
-            slot.failure = VastError.MEDIA_FILE_TIMEOUT
-            listener?.onAdFailed(VastError.MEDIA_FILE_TIMEOUT, slot.ad)
-        }
+        send(slot.engine.playbackDidStall(), slot)
+        slot.failure = VastError.MEDIA_FILE_TIMEOUT
+        listener?.onAdFailed(VastError.MEDIA_FILE_TIMEOUT, slot.ad)
         endSlot(slot)
         breakPlayer?.abandon(slot)
     }
@@ -772,7 +824,7 @@ public class VastAdSession internal constructor(
         lastOutcome = outcome
         // Exactly once per `begin`, whatever the outcome: a measurement session
         // left open counts against the vendor, not against us.
-        measurement?.finish()
+        closeMeasurement(slot)
         listener?.onAdFinished(slot.ad, outcome)
         if (activeSlot === slot) activeSlot = null
     }
@@ -786,7 +838,7 @@ public class VastAdSession internal constructor(
         slot.failure?.let { return VastAdOutcome.Failed(it) }
         val engine = slot.engine
         if (!engine.isFinished) return VastAdOutcome.Failed(VastError.MEDIA_FILE_TIMEOUT)
-        return if (engine.watched >= engine.duration * VastTrackingEngine.COMPLETION_THRESHOLD) {
+        return if (engine.completed) {
             VastAdOutcome.Completed
         } else {
             VastAdOutcome.Failed(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
@@ -872,31 +924,13 @@ public class VastAdSession internal constructor(
      */
     private fun send(beacons: List<VastBeacon>, slot: VastAdSlot?, ad: VastAd? = slot?.ad) {
         if (beacons.isEmpty()) return
-        notifyMeasurement(beacons, slot)
         notifyListener(beacons, ad)
-        val expanded = beacons.map { expandMacros(it, slot, ad) }
+        val expanded = beacons.map { expandMacros(it, slot) }
         val transport = environment.transport
         DELIVERY.launch { transport.fire(expanded) }
     }
 
-    /**
-     * Measurement is driven from the beacons rather than from separate call sites,
-     * so what a vendor observes is the same sequence, in the same order, that the
-     * ad server is told about.
-     */
-    private fun notifyMeasurement(beacons: List<VastBeacon>, slot: VastAdSlot?) {
-        val measurement = measurement ?: return
-        var last: VastMeasurementEvent? = null
-        for (beacon in beacons) {
-            val event = measurementEvent(beacon.kind, lastTick?.isMuted ?: false, slot?.engine?.duration ?: 0.0)
-            // One `<Impression>` element per vendor is normal; one impression is what happened.
-            if (event == null || event == last) continue
-            last = event
-            measurement.record(event)
-        }
-    }
-
-    /** The listener hears the same sequence, in the same order, for the same reason measurement does. */
+    /** Beacon observers hear only actual URL dispatches. */
     private fun notifyListener(beacons: List<VastBeacon>, ad: VastAd?) {
         val listener = listener ?: return
         var last: VastBeacon.Kind? = null
@@ -908,8 +942,9 @@ public class VastAdSession internal constructor(
         }
     }
 
-    private fun expandMacros(beacon: VastBeacon, slot: VastAdSlot?, ad: VastAd?): VastBeacon {
+    private fun expandMacros(beacon: VastBeacon, slot: VastAdSlot?): VastBeacon {
         val kind = beacon.kind
+        val ready = capabilities(slot)
         val context = VastMacroExpander.Context(
             // Only an error beacon carries a code, and it is the code for *this*
             // failure. `[REASON]` works the same way.
@@ -920,12 +955,12 @@ public class VastAdSession internal constructor(
             playerSize = surfaceSize,
             isMuted = lastTick?.isMuted,
             appBundle = environment.appBundle,
-            verificationVendors = ad?.adVerifications?.mapNotNull { it.vendor }.orEmpty(),
-            omidPartner = measurement?.omidPartner,
+            verificationVendors = ready?.supportedVendors?.toList().orEmpty(),
+            omidPartner = ready?.partner,
             host = configuration.macroValues,
             mediaMimeType = slot?.mediaFile?.mimeType,
             transactionId = transactionId,
-            executesOmid = measurement != null,
+            executesOmid = ready != null,
         )
         return beacon.copy(url = macros.expandUrl(beacon.url, context))
     }
@@ -940,12 +975,9 @@ public class VastAdSession internal constructor(
         /** Less than this between ticks is the playhead sitting still, not moving. */
         const val ADVANCE_EPSILON_SECONDS: Double = 0.01
 
-        /**
-         * How close to the end of a creative a stop stops being a pause: wider than
-         * the engine's own completion margin and than one tick, so it holds
-         * whichever of the end and the stop arrives first.
-         */
-        const val END_OF_CREATIVE_MARGIN_SECONDS: Double = 0.5
+        private val REQUEST_MEASUREMENT = Regex(
+            """(?:\[|%5[bB])(OMIDPARTNER|VERIFICATIONVENDORS|APIFRAMEWORKS|REASON)(?:\]|%5[dD])""",
+        )
 
         /**
          * Beacons outlive the session that sent them: a screen closing the moment
@@ -954,24 +986,6 @@ public class VastAdSession internal constructor(
         @Suppress("InjectDispatcher") // Process-wide, and on I/O whatever the host runs on.
         private val DELIVERY = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        private fun measurementEvent(kind: VastBeacon.Kind, isMuted: Boolean, duration: Double): VastMeasurementEvent? = when (kind) {
-            VastBeacon.Kind.Impression -> VastMeasurementEvent.Impression
-            is VastBeacon.Kind.Progress -> VastMeasurementEvent.Progress(kind.offset)
-            VastBeacon.Kind.ClickTracking, VastBeacon.Kind.CustomClick -> VastMeasurementEvent.Clicked
-            is VastBeacon.Kind.Error -> VastMeasurementEvent.Failed(kind.error)
-            // Both are only fired when nothing is measuring, so nobody is listening for them.
-            is VastBeacon.Kind.VerificationNotExecuted, VastBeacon.Kind.ViewUndetermined -> null
-            is VastBeacon.Kind.Tracking -> when (kind.event) {
-                VastTrackingEvent.START -> VastMeasurementEvent.Start(duration, isMuted)
-                VastTrackingEvent.FIRST_QUARTILE, VastTrackingEvent.MIDPOINT,
-                VastTrackingEvent.THIRD_QUARTILE, VastTrackingEvent.COMPLETE,
-                -> VastMeasurementEvent.Quartile(kind.event)
-                VastTrackingEvent.PAUSE -> VastMeasurementEvent.Pause
-                VastTrackingEvent.RESUME -> VastMeasurementEvent.Resume
-                VastTrackingEvent.SKIP -> VastMeasurementEvent.Skipped
-                else -> null
-            }
-        }
     }
 }
 
@@ -990,6 +1004,10 @@ internal class VastAdSlot(
     val mediaFile: VastAd.MediaFile,
     val engine: VastTrackingEngine,
 ) {
+    var measurement: AdMeasurement? = null
+    var prepared = false
+    var rendered = false
+    var pendingFrame = false
     var loadedReported = false
     var skipped = false
     var finished = false

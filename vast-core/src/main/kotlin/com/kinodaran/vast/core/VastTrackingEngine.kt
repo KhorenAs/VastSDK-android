@@ -54,6 +54,35 @@ public class VastTrackingEngine(
     public var isFinished: Boolean = false
         private set
 
+    /** Contiguous coverage and a real end, independent of tracking URLs. */
+    public var completed: Boolean = false
+        private set
+
+    private var observer: ((VastBeacon.Kind) -> Unit)? = null
+    private var seenFrame = false
+    private var skippedAhead = false
+
+    /**
+     * Bind before playback for explicit first-frame and end signals. The caller owns verification
+     * and viewability outcomes. Logical events are emitted before looking up any URL.
+     */
+    public fun bindPlayer(onEvent: (VastBeacon.Kind) -> Unit) {
+        check(observer == null && !firedImpression && !isFinished)
+        observer = onEvent
+    }
+
+    /** A decoded frame reached the ad surface. A paused first frame is not a start. */
+    public fun firstFrameRendered(): List<VastBeacon> {
+        if (isFinished || seenFrame) return emptyList()
+        seenFrame = true
+        return impressionIfNeeded()
+    }
+
+    /** Explicit player discontinuity, including seeks shorter than the sampling tolerance. */
+    public fun noteForwardSeek() {
+        skippedAhead = true
+    }
+
     private val fired = mutableSetOf<VastTrackingEvent>()
     private val firedProgress = mutableSetOf<Int>()
     private var firedImpression = false
@@ -78,15 +107,19 @@ public class VastTrackingEngine(
                 duration = reported
             }
 
-            if (tick.rate > 0) {
-                beacons += startIfNeeded()
+            if (observer != null && !seenFrame) return emptyList()
+            if (tick.rate == 1f && !skippedAhead) {
+                beacons += impressionIfNeeded()
+                beacons += fire(VastTrackingEvent.START)
                 advanceWatched(tick)
             }
 
             beacons += quartileBeacons()
             beacons += progressBeacons()
 
-            if (duration > 0 && watched >= max(duration - SELF_COMPLETION_MARGIN, duration * COMPLETION_THRESHOLD)) {
+            // Bound players report the actual end. Standalone clocks must reach full duration.
+            val reachedEnd = duration > 0 && watched >= duration
+            if (observer == null && reachedEnd && !skippedAhead) {
                 beacons += finish()
             }
         } finally {
@@ -120,34 +153,26 @@ public class VastTrackingEngine(
     public fun playbackDidReachEnd(): List<VastBeacon> {
         if (isFinished) return emptyList()
         val beacons = progressBeacons().toMutableList()
-        if (watched >= duration * COMPLETION_THRESHOLD) {
-            beacons += fire(VastTrackingEvent.COMPLETE)
+        // The 200 ms clock can miss the final 10% of a two-second ad. Accept that last
+        // sample only after a real end, with continuous coverage through all quartiles.
+        val covered = duration > 0 && watched >= duration * QUARTILES.last().first && duration - watched <= SELF_COMPLETION_MARGIN
+        if (covered && !skippedAhead && firedImpression) {
+            beacons += finish()
+        } else {
+            beacons += fail(VastError.MEDIA_FILE_DISPLAY_PROBLEM)
         }
-        isFinished = true
         return beacons
     }
 
-    /**
-     * Playback stopped advancing and is not going to resume.
-     *
-     * A creative that stalls *after* being watched through is finished, not
-     * broken. Reporting 402 for its last few frames would tell the ad server a
-     * delivered impression had failed.
-     */
-    public fun playbackDidStall(): List<VastBeacon> {
-        if (isFinished) return emptyList()
-        if (duration > 0 && watched >= duration * COMPLETION_THRESHOLD) {
-            return playbackDidReachEnd()
-        }
-        return fail(VastError.MEDIA_FILE_TIMEOUT)
-    }
+    /** A stall never establishes the end of the creative. */
+    public fun playbackDidStall(): List<VastBeacon> = fail(VastError.MEDIA_FILE_TIMEOUT)
 
     public fun userDidSkip(): List<VastBeacon> {
         if (isFinished) return emptyList()
         isFinished = true
         // A skipped ad may still owe progress beacons that its watched time
         // already earned (§3.14.1), so those are emitted before `skip`.
-        return progressBeacons() + fire(VastTrackingEvent.SKIP)
+        return progressBeacons() + fire(VastTrackingEvent.SKIP) + viewabilityUndetermined()
     }
 
     /**
@@ -165,7 +190,8 @@ public class VastTrackingEngine(
     public fun fail(error: VastError): List<VastBeacon> {
         if (isFinished) return emptyList()
         isFinished = true
-        return ad.errors.map { VastBeacon(VastBeacon.Kind.Error(error), it, ad.id) }
+        observer?.invoke(VastBeacon.Kind.Error(error))
+        return ad.errors.map { VastBeacon(VastBeacon.Kind.Error(error), it, ad.id) } + viewabilityUndetermined()
     }
 
     /** `<CustomClick>` — an interaction the host saw and the engine cannot. */
@@ -193,30 +219,34 @@ public class VastTrackingEngine(
             return
         }
         val elapsed = max(0.0, tick.wallClock - previous.wallClock) * tick.rate.toDouble()
-        val reachable = watched + elapsed + SEEK_TOLERANCE
-        if (tick.adTime > reachable) return
+        // A jump from 97% to the end in a few milliseconds must not look like a final clock sample.
+        val tolerance = if (duration - tick.adTime <= SELF_COMPLETION_MARGIN) SELF_COMPLETION_MARGIN else SEEK_TOLERANCE
+        val reachable = watched + elapsed + tolerance
+        if (tick.adTime > reachable) {
+            skippedAhead = true
+            return
+        }
         watched = max(watched, tick.adTime)
     }
 
-    private fun startIfNeeded(): List<VastBeacon> {
+    private fun impressionIfNeeded(): List<VastBeacon> {
         val beacons = mutableListOf<VastBeacon>()
         if (!firedImpression) {
             firedImpression = true
+            observer?.invoke(VastBeacon.Kind.Impression)
             beacons += ad.impressions.map { VastBeacon(VastBeacon.Kind.Impression, it, ad.id) }
             // Reported with the impression, not later: the vendor is deciding right
             // now whether this session counts as measured.
-            beacons += verificationsNotExecuted()
-            beacons += viewabilityUndetermined()
+            if (observer == null) beacons += verificationsNotExecuted()
             beacons += fire(VastTrackingEvent.CREATIVE_VIEW)
         }
-        beacons += fire(VastTrackingEvent.START)
         return beacons
     }
 
     /**
      * One beacon per tracker of every vendor whose code will not run.
      *
-     * Reason 2 (`RESOURCE_LOAD_ERROR`) never originates here — only whoever tried
+     * Reason 3 (`RESOURCE_LOAD_ERROR`) never originates here — only whoever tried
      * to load a resource can report that, and by definition nothing tried.
      */
     private fun verificationsNotExecuted(): List<VastBeacon> {
@@ -227,7 +257,7 @@ public class VastTrackingEngine(
             } else {
                 VastVerification.NotExecutedReason.NOT_EXECUTED
             }
-            verification.notExecutedTrackers.map { VastBeacon(VastBeacon.Kind.VerificationNotExecuted(reason), it, ad.id) }
+            verification.notExecutedTrackers.distinct().map { VastBeacon(VastBeacon.Kind.VerificationNotExecuted(reason), it, ad.id) }
         }
     }
 
@@ -240,9 +270,9 @@ public class VastTrackingEngine(
      * whoever asked.
      */
     private fun viewabilityUndetermined(): List<VastBeacon> {
-        if (measurementWillRun) return emptyList()
+        if (observer != null || measurementWillRun || !firedImpression) return emptyList()
         val asked = ad.viewableImpression ?: return emptyList()
-        return asked.viewUndetermined.map { VastBeacon(VastBeacon.Kind.ViewUndetermined, it, ad.id) }
+        return asked.viewUndetermined.distinct().map { VastBeacon(VastBeacon.Kind.ViewUndetermined, it, ad.id) }
     }
 
     private fun quartileBeacons(): List<VastBeacon> {
@@ -255,10 +285,13 @@ public class VastTrackingEngine(
 
     private fun progressBeacons(): List<VastBeacon> {
         val beacons = mutableListOf<VastBeacon>()
+        if (!firedImpression) return emptyList()
+        val notified = mutableSetOf<Double>()
         ad.linear.progressEvents.forEachIndexed { index, event ->
             val offset = event.offset.seconds(duration)
             if (watched < offset || index in firedProgress) return@forEachIndexed
             firedProgress += index
+            if (notified.add(offset)) observer?.invoke(VastBeacon.Kind.Progress(offset))
             beacons += VastBeacon(VastBeacon.Kind.Progress(offset), event.url, ad.id)
         }
         return beacons
@@ -266,12 +299,14 @@ public class VastTrackingEngine(
 
     private fun finish(): List<VastBeacon> {
         isFinished = true
-        return fire(VastTrackingEvent.COMPLETE)
+        completed = true
+        return fire(VastTrackingEvent.COMPLETE) + viewabilityUndetermined()
     }
 
     /** Emits an event's URIs at most once when the event is once-only. */
     private fun fire(event: VastTrackingEvent): List<VastBeacon> {
         if (event.isOnce && !fired.add(event)) return emptyList()
+        observer?.invoke(VastBeacon.Kind.Tracking(event))
         return event.equivalents
             .flatMap { ad.linear.trackingEvents[it].orEmpty() }
             .map { VastBeacon(VastBeacon.Kind.Tracking(event), it, ad.id) }
@@ -291,24 +326,10 @@ public class VastTrackingEngine(
          */
         public const val SEEK_TOLERANCE: Double = 0.75
 
-        /**
-         * Fraction of the creative that counts as "played to the end". Declared
-         * `<Duration>` and real media length routinely differ by a fraction of a
-         * second, and the last tick rarely lands exactly on the final frame.
-         */
+        /** Legacy ratio retained for source compatibility. Player completion requires an end callback. */
         public const val COMPLETION_THRESHOLD: Double = 0.97
 
-        /**
-         * How close to the end, in seconds, the engine will call the creative
-         * finished *by itself*, with no word from the player.
-         *
-         * A margin rather than a fraction, because the gap that matters is one
-         * tick and a tick is a fixed 200ms whether the creative runs ten seconds
-         * or sixty. A ratio held the wrong quantity constant: 0.97 stopped a
-         * thirty-second ad with nearly a second unplayed — usually where the logo
-         * is. [COMPLETION_THRESHOLD] asks a different question, whether enough of
-         * the creative was *watched*, and keeps its own value.
-         */
+        /** Maximum unsampled tail accepted only on a natural end callback. */
         public const val SELF_COMPLETION_MARGIN: Double = 0.25
     }
 }

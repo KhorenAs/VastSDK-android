@@ -1,7 +1,10 @@
 package com.kinodaran.vast.kit
 
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.view.Surface
+import androidx.media3.common.Format
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.lifecycle.Lifecycle
@@ -58,6 +61,8 @@ class VastAdsLoaderTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val clock = FakeClock(true)
     private lateinit var player: ExoPlayer
+    private val texture = SurfaceTexture(0)
+    private val output = Surface(texture)
     private val reported = mutableListOf<String>()
     private val events = mutableListOf<String>()
 
@@ -96,11 +101,14 @@ class VastAdsLoaderTest {
     @Before
     fun setUp() {
         player = TestExoPlayerBuilder(context).setClock(clock).build()
+        player.setVideoSurface(output)
     }
 
     @After
     fun tearDown() {
         player.release()
+        output.release()
+        texture.release()
     }
 
     // MARK: - Playing through
@@ -120,6 +128,26 @@ class VastAdsLoaderTest {
         assertTrue(DefaultMediaSourceFactory(context).createMediaSource(item) is DashMediaSource)
     }
 
+
+    @Test
+    fun preparationFromAnotherSourceCannotSettleTheCurrentSlot() {
+        val session = session(mapOf(TAG to inLine("active")))
+        start(session)
+        runUntil { session.currentSlot != null }
+        val active = checkNotNull(session.currentSlot)
+        val detached = AdsMediaSource(
+            FakeMediaSource(FakeTimeline()), DataSpec(Uri.parse(TAG)), "ads-1",
+            FakeMediaSourceFactory(), session.adsLoader, AdViewProvider { FrameLayout(context) },
+        )
+        active.prepared = false
+        active.loadedReported = false
+        session.adsLoader.handlePrepareComplete(detached, 0, 0)
+        session.adsLoader.handlePrepareError(detached, 0, 0, java.io.IOException("stale"))
+        assertFalse(active.prepared)
+        assertFalse(active.finished)
+        assertTrue(session.currentSlot === active)
+        session.release()
+    }
 
     @Test
     fun aSingleAdPlaysToTheEndAndTheContentFollows() {
@@ -143,7 +171,7 @@ class VastAdsLoaderTest {
 
         assertEquals(
             listOf("started p1 1/2", "finished p1 Completed", "started p2 2/2", "finished p2 Completed", "all finished"),
-            events,
+            events, "$reported",
         )
     }
 
@@ -556,7 +584,10 @@ class VastAdsLoaderTest {
         val adSource = object : MediaSource.Factory by fake {
             override fun createMediaSource(mediaItem: MediaItem): MediaSource {
                 onAdMediaItem(mediaItem)
-                return fake.createMediaSource(mediaItem)
+                // A timeline alone cannot produce a first-frame callback. Supply actual fake video samples.
+                val window = FakeTimeline.TimelineWindowDefinition.Builder().setMediaItem(mediaItem)
+                    .setWindowPositionInFirstPeriodUs(0).setDurationUs(10_000_000)
+                return FakeMediaSource(FakeTimeline(window.build()), Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build())
             }
         }
         val source = AdsMediaSource(content, DataSpec(tag), "ads-1", adSource, session.adsLoader, AdViewProvider { FrameLayout(context) })
@@ -586,6 +617,8 @@ class VastAdsLoaderTest {
         is VastBeacon.Kind.Error -> "error ${kind.error.code}"
         is VastBeacon.Kind.VerificationNotExecuted -> "verificationNotExecuted"
         VastBeacon.Kind.ViewUndetermined -> "viewUndetermined"
+        VastBeacon.Kind.Viewable -> "viewable"
+        VastBeacon.Kind.NotViewable -> "notViewable"
         VastBeacon.Kind.CustomClick -> "customClick"
     }
 

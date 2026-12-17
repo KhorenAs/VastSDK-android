@@ -323,6 +323,13 @@ public final class com/kinodaran/vast/core/VastBeacon$Kind$Impression : com/kino
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class com/kinodaran/vast/core/VastBeacon$Kind$NotViewable : com/kinodaran/vast/core/VastBeacon$Kind {
+	public static final field INSTANCE Lcom/kinodaran/vast/core/VastBeacon$Kind$NotViewable;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class com/kinodaran/vast/core/VastBeacon$Kind$Progress : com/kinodaran/vast/core/VastBeacon$Kind {
 	public fun <init> (D)V
 	public final fun component1 ()D
@@ -358,6 +365,13 @@ public final class com/kinodaran/vast/core/VastBeacon$Kind$VerificationNotExecut
 
 public final class com/kinodaran/vast/core/VastBeacon$Kind$ViewUndetermined : com/kinodaran/vast/core/VastBeacon$Kind {
 	public static final field INSTANCE Lcom/kinodaran/vast/core/VastBeacon$Kind$ViewUndetermined;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kinodaran/vast/core/VastBeacon$Kind$Viewable : com/kinodaran/vast/core/VastBeacon$Kind {
+	public static final field INSTANCE Lcom/kinodaran/vast/core/VastBeacon$Kind$Viewable;
 	public fun equals (Ljava/lang/Object;)Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
@@ -731,11 +745,15 @@ public final class com/kinodaran/vast/core/VastTrackingEngine {
 	public fun <init> (Lcom/kinodaran/vast/core/VastAd;Ljava/lang/Double;Z)V
 	public synthetic fun <init> (Lcom/kinodaran/vast/core/VastAd;Ljava/lang/Double;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun advance (Lcom/kinodaran/vast/core/VastTick;)Ljava/util/List;
+	public final fun bindPlayer (Lkotlin/jvm/functions/Function1;)V
 	public final fun creativeDidLoad ()Ljava/util/List;
 	public final fun fail (Lcom/kinodaran/vast/core/VastError;)Ljava/util/List;
+	public final fun firstFrameRendered ()Ljava/util/List;
+	public final fun getCompleted ()Z
 	public final fun getDuration ()D
 	public final fun getWatched ()D
 	public final fun isFinished ()Z
+	public final fun noteForwardSeek ()V
 	public final fun playbackDidReachEnd ()Ljava/util/List;
 	public final fun playbackDidStall ()Ljava/util/List;
 	public final fun report (Lcom/kinodaran/vast/core/VastTrackingEvent;)Ljava/util/List;
@@ -809,6 +827,7 @@ public final class com/kinodaran/vast/core/VastVerification$NotExecutedReason : 
 	public static final field NOT_EXECUTED Lcom/kinodaran/vast/core/VastVerification$NotExecutedReason;
 	public static final field RESOURCE_LOAD_ERROR Lcom/kinodaran/vast/core/VastVerification$NotExecutedReason;
 	public static final field RESOURCE_NOT_SUPPORTED Lcom/kinodaran/vast/core/VastVerification$NotExecutedReason;
+	public static final field RESOURCE_REJECTED Lcom/kinodaran/vast/core/VastVerification$NotExecutedReason;
 	public final fun getCode ()I
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lcom/kinodaran/vast/core/VastVerification$NotExecutedReason;

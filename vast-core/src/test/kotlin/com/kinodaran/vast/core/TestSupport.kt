@@ -40,5 +40,7 @@ internal val VastBeacon.label: String
         is VastBeacon.Kind.Error -> "error ${kind.error.code}"
         is VastBeacon.Kind.VerificationNotExecuted -> "verificationNotExecuted ${kind.reason.code}"
         VastBeacon.Kind.ViewUndetermined -> "viewUndetermined"
+        VastBeacon.Kind.Viewable -> "viewable"
+        VastBeacon.Kind.NotViewable -> "notViewable"
         VastBeacon.Kind.CustomClick -> "customClick"
     }
