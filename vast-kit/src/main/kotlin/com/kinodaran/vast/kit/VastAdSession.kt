@@ -15,7 +15,7 @@ import com.kinodaran.vast.core.VastBeacon
 import com.kinodaran.vast.core.VastError
 import com.kinodaran.vast.core.VastException
 import com.kinodaran.vast.core.VastMacroExpander
-import com.kinodaran.vast.core.VastMediaFileSelector
+import com.kinodaran.vast.core.VastMediaLimits
 import com.kinodaran.vast.core.VastPodScheduler
 import com.kinodaran.vast.core.VastResourceLoader
 import com.kinodaran.vast.core.VastTagResolver
@@ -85,6 +85,7 @@ public class VastAdSession internal constructor(
         val appLifecycle: Lifecycle? = null,
         /** The media controls' name for an ad with no `<AdTitle>`, in the device's language. */
         val nowPlayingTitle: String = "Advertisement",
+        val mediaDevice: MediaDevice? = null,
     ) {
         fun isAppVisible(): Boolean = appLifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) ?: true
 
@@ -209,8 +210,7 @@ public class VastAdSession internal constructor(
         timeoutSeconds = configuration.wrapperTimeoutSeconds,
     )
     private val macros = VastMacroExpander()
-    private val selector = VastMediaFileSelector()
-
+    internal val media = MediaSelection(configuration, environment)
     // MARK: - The break in progress
 
     private var scheduler: VastPodScheduler? = null
@@ -513,6 +513,7 @@ public class VastAdSession internal constructor(
         // A pre-roll holds the content until it resolves, so the session is loading.
         // A break asked for during the content is not: the content plays on while
         // its response comes back, and nothing should look as though it stopped.
+        media.begin()
         if (blocking) mutableState.value = VastAdState.Loading
         transactionId = UUID.randomUUID().toString()
         val ads = try {
@@ -581,13 +582,12 @@ public class VastAdSession internal constructor(
             failUnplayed(ad, VastError.TRAFFICKING)
             return null
         }
-        val file = try {
-            selector.select(ad.linear.mediaFiles, capabilities())
+        return try {
+            media.plan(index, ad, surfaceSize)
         } catch (_: VastException) {
             failUnplayed(ad, VastError.NO_SUPPORTED_MEDIA_FILE)
-            return null
+            null
         }
-        return VastAdSlot(index, ad, file, VastTrackingEngine(ad))
     }
 
     /** §3.3.1: a failed pod member is replaced by an unplayed stand-alone ad, if the response had one. */
@@ -600,6 +600,7 @@ public class VastAdSession internal constructor(
     }
 
     private fun failUnplayed(ad: VastAd, error: VastError) {
+        lastOutcome = VastAdOutcome.Failed(error)
         val engine = VastTrackingEngine(ad)
         send(engine.fail(error), null, ad)
         listener?.onAdFailed(error, ad)
@@ -692,7 +693,18 @@ public class VastAdSession internal constructor(
 
     /** The player is now showing this creative. */
     internal fun slotStarted(slot: VastAdSlot, total: Int, clock: VastClock) {
-        if (slot.finished || activeSlot === slot) return
+        if (slot.finished) return
+        val resumed = slot.awaitingReplacement
+        slot.awaitingReplacement = false
+        if (activeSlot === slot) {
+            // A host clock may bind to the physical period on collection. Restart only
+            // that sampling job. The existing creative, engine and OM session stay live.
+            if (resumed) {
+                stopTicking()
+                startTicking(slot, clock)
+            }
+            return
+        }
         activeSlot?.let { closeMeasurement(it) }
         activeSlot = slot
         compliance.reset()
@@ -714,13 +726,17 @@ public class VastAdSession internal constructor(
         if (!environment.isAppVisible()) hold(Hold.OFF_SCREEN)
         if (mutableInPictureInPicture.value) applyPictureInPicturePolicy()
 
+        startTicking(slot, clock)
+    }
+
+    private fun startTicking(slot: VastAdSlot, clock: VastClock) {
         val activeClock = configuration.clock ?: clock
         slot.clock = activeClock
         var lastAdvance = environment.uptimeSeconds()
         var lastPosition = -1.0
         tickJob = scope.launch {
             activeClock.ticks().collect { tick ->
-                if (activeSlot !== slot || slot.finished) return@collect
+                if (activeSlot !== slot || slot.finished || slot.awaitingReplacement) return@collect
                 lastTick = tick
                 send(slot.engine.advance(tick), slot)
                 update(tick, slot.ad)
@@ -897,16 +913,6 @@ public class VastAdSession internal constructor(
         return if (suppressesAdUi(ad) && drawnBySdk) VastSkipPresentation.HOST else configuration.skipPresentation
     }
 
-    /**
-     * The surface the creative will actually be shown on, used to rank media
-     * files. The ad surface is the player area, so asking it is asking the right
-     * thing; the whole screen is only the fallback for before it has been laid out.
-     */
-    private fun capabilities(): VastMediaFileSelector.Capabilities {
-        val size = surfaceSize ?: environment.screenSize() ?: VastMacroExpander.Size(1280, 720)
-        return VastMediaFileSelector.Capabilities(width = size.width, height = size.height)
-    }
-
     internal val isTelevision: Boolean get() = environment.isTelevision
 
     internal val currentSlot: VastAdSlot? get() = activeSlot
@@ -1001,9 +1007,30 @@ internal sealed interface VastAdTag {
 internal class VastAdSlot(
     val index: Int,
     val ad: VastAd,
-    val mediaFile: VastAd.MediaFile,
+    var mediaFile: VastAd.MediaFile,
     val engine: VastTrackingEngine,
 ) {
+    // Media3 cannot replace an already attempted URL. The logical creative, engine and
+    // measurement stay the same even when the next physical media period is added.
+    val alternatives = ArrayDeque<VastAd.MediaFile>()
+    var mediaIndex = index
+    var limits: VastMediaLimits? = null
+    var loadStarted: Double? = null
+    var attemptDeadline: Double? = null
+    var pausedSince: Double? = null
+    var awaitingReplacement = false
+
+    fun retry(nextIndex: Int, remainingMs: Long): Boolean {
+        if (finished || rendered || pendingFrame) return false
+        if (remainingMs <= 0 || engine.isFinished) return false
+        mediaFile = alternatives.removeFirstOrNull() ?: return false
+        mediaIndex = nextIndex
+        attemptDeadline = null
+        prepared = false
+        awaitingReplacement = true
+        return true
+    }
+
     var measurement: AdMeasurement? = null
     var prepared = false
     var rendered = false

@@ -8,6 +8,7 @@ import com.kinodaran.vast.core.VastBeacon
 import com.kinodaran.vast.core.VastDocument
 import com.kinodaran.vast.core.VastError
 import com.kinodaran.vast.core.VastMacroExpander
+import com.kinodaran.vast.core.VastMediaSelectionPolicy
 import com.kinodaran.vast.core.VastParser
 import com.kinodaran.vast.core.VastResourceLoader
 import com.kinodaran.vast.core.VastTick
@@ -86,6 +87,93 @@ class VastAdSessionTest {
         clock.play(from = 9.6, to = 10.0)
         session.slotLeft(slot, naturally = true)
         assertEquals(VastAdOutcome.Completed, slot.outcome)
+    }
+
+    @Test
+    fun alternativesUseOneDeadlineIncludingWrapperResolutionAndRejectDeferredFrames() {
+        val selection = session(VastConfiguration(resolutionTimeoutSeconds = 5.0)).media
+        val source = slot("variants").ad
+        val file = source.linear.mediaFiles.single()
+        val files = listOf(file, file.copy(url = "https://cdn.test/b.mp4"), file.copy(url = "https://cdn.test/c.mp4"))
+        val ad = source.copy(linear = source.linear.copy(mediaFiles = files))
+        selection.begin()
+        uptime = 2.0
+        val planned = selection.plan(0, ad, null)
+        assertEquals(3000L, selection.remainingLoadMs(planned))
+        assertTrue(planned.retry(1, selection.remainingLoadMs(planned)))
+        uptime = 4.0
+        assertEquals(1000L, selection.remainingLoadMs(planned))
+        planned.pendingFrame = true
+        assertFalse(planned.retry(2, selection.remainingLoadMs(planned)))
+        planned.pendingFrame = false
+        uptime = 5.1
+        assertFalse(planned.retry(2, selection.remainingLoadMs(planned)))
+        val disabled = VastConfiguration(mediaSelectionPolicy = VastMediaSelectionPolicy(enableFallback = false))
+        assertTrue(session(disabled).media.plan(0, ad, null).alternatives.isEmpty())
+    }
+
+    @Test
+    fun startupTimerKeepsItsDeadlineOnReattachAndExcludesPauses() {
+        val selection = session(VastConfiguration(resolutionTimeoutSeconds = 6.0)).media
+        val slot = slot("paused")
+        slot.alternatives += slot.mediaFile.copy(url = "https://cdn.test/other.mp4")
+        assertEquals(3000L, selection.attemptMs(slot, true))
+        uptime = 2.0
+        assertEquals(1000L, selection.attemptMs(slot, true))
+        assertEquals(null, selection.attemptMs(slot, false))
+        uptime = 22.0
+        assertEquals(1000L, selection.attemptMs(slot, true))
+        assertEquals(4000L, selection.remainingLoadMs(slot))
+    }
+
+    @Test
+    fun prepareErrorDuringALongPauseCanRetryWithTheUnspentBudget() {
+        val selection = session(VastConfiguration(resolutionTimeoutSeconds = 6.0)).media
+        val slot = slot("paused")
+        slot.alternatives += slot.mediaFile.copy(url = "https://cdn.test/backup.mp4")
+        assertEquals(3000L, selection.attemptMs(slot, true))
+        uptime = 2.0
+        assertEquals(null, selection.attemptMs(slot, false))
+        uptime = 22.0
+        val remaining = selection.remainingLoadMs(slot)
+        assertEquals(4000L, remaining)
+        assertTrue(slot.retry(1, remaining))
+        assertEquals(null, selection.attemptMs(slot, false))
+        uptime = 32.0
+        assertEquals(4000L, selection.attemptMs(slot, true))
+        uptime = 33.0
+        assertEquals(3000L, selection.remainingLoadMs(slot))
+    }
+
+    @Test
+    fun measuredBandwidthExpiresAndIsIgnoredWhenDisabled() {
+        val source = slot("variants").ad
+        val high = source.linear.mediaFiles.single().copy(bitrate = 4200)
+        val low = high.copy(url = "https://cdn.test/low.mp4", bitrate = 700)
+        val ad = source.copy(linear = source.linear.copy(mediaFiles = listOf(high, low)))
+        val media = session().media
+        media.noteBandwidth(0, 1_000_000)
+        assertEquals(high.url, media.plan(0, ad, null).mediaFile.url)
+        media.noteBandwidth(1024, 1_000_000)
+        assertEquals(low.url, media.plan(0, ad, null).mediaFile.url)
+        uptime += 31.0
+        assertEquals(high.url, media.plan(0, ad, null).mediaFile.url)
+        val disabled = session(VastConfiguration(mediaSelectionPolicy = VastMediaSelectionPolicy(automaticBandwidthDetection = false)))
+        disabled.media.noteBandwidth(1024, 1_000_000)
+        assertEquals(high.url, disabled.media.plan(0, ad, null).mediaFile.url)
+    }
+
+    @Test
+    fun explicitSurfaceOverridesPlayerPixelsWhichOverrideTheScreen() {
+        val media = session().media
+        val source = slot("surface").ad
+        val large = source.linear.mediaFiles.single().copy(width = 1280, height = 720)
+        val small = large.copy(url = "https://cdn.test/small.mp4", width = 320, height = 180)
+        val ad = source.copy(linear = source.linear.copy(mediaFiles = listOf(large, small)))
+        assertEquals(large.url, media.plan(0, ad, null).mediaFile.url)
+        media.notePlayerSurface(320, 180)
+        assertEquals(small.url, media.plan(0, ad, null).mediaFile.url)
+        assertEquals(large.url, media.plan(0, ad, VastMacroExpander.Size(1280, 720)).mediaFile.url)
     }
 
     // MARK: - Holds

@@ -8,10 +8,12 @@ import androidx.media3.common.AdViewProvider
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.Clock
+import androidx.media3.common.util.HandlerWrapper
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSpec
@@ -64,10 +66,23 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     private var nextPlayer: Player? = null
     private var player: Player? = null
     private var source: AdsMediaSource? = null
+    private var detachedSource: AdsMediaSource? = null
     private var eventListener: AdsLoader.EventListener? = null
     private var adsId: Any? = null
     private var adPlaybackState: AdPlaybackState? = null
     private var resolution: Job? = null
+    private var mediaTimeout: HandlerWrapper? = null
+    private val trackLimits = AdTrackLimits()
+    private val bandwidth = object : AnalyticsListener {
+        override fun onBandwidthEstimate(
+            eventTime: AnalyticsListener.EventTime,
+            totalLoadTimeMs: Int,
+            totalBytesLoaded: Long,
+            bitrateEstimate: Long,
+        ) {
+            if (totalLoadTimeMs > 0) session.media.noteBandwidth(totalBytesLoaded, bitrateEstimate)
+        }
+    }
     private val period = Timeline.Period()
 
     /**
@@ -82,6 +97,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
 
     /** The creative on screen, if the player is on one of ours. */
     private var playing: VastAdSlot? = null
+    private var playingContent: MediaItem? = null
 
     /** Breaks asked for while another was resolving or playing, in the order they were asked for. */
     private val pending = ArrayDeque<VastAdTag>()
@@ -102,10 +118,29 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
             val slot = slotAt(id.adGroupIndex, id.adIndexInAdGroup) ?: return
             if (slot.finished) return
             if (slot === session.currentSlot) session.firstFrame(slot) else slot.pendingFrame = true
+            publishFollowing(slot)
+        }
+    }
+
+    // A fatal renderer error can detach the ads source before ExoPlayer informs its listeners.
+    // Observe errors for the setPlayer lifetime so we can still settle that exact creative.
+    private val errors = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            val active = nextPlayer ?: return
+            val slot = session.currentSlot ?: return
+            if (slot.finished || slot.awaitingReplacement || playing !== slot) return
+            if (active.isReleasedPlayer() || active.currentMediaItem != playingContent) return
+            if (error.errorCode in RETRYABLE_MEDIA_ERRORS && restartSource(active, slot)) return
+            session.slotFailed(slot, VastError.MEDIA_FILE_DISPLAY_PROBLEM)
+            if (source == null) session.breakEnded()
         }
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onSurfaceSizeChanged(width: Int, height: Int) {
+            session.media.notePlayerSurface(width, height)
+        }
+
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             sync(naturally = false)
             enterInsertedBreakIfReady()
@@ -119,7 +154,10 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         }
 
         override fun onRenderedFirstFrame() {
-            if (player !is ExoPlayer) currentSlot()?.let { session.firstFrame(it) }
+            if (player !is ExoPlayer) currentSlot()?.let {
+                session.firstFrame(it)
+                publishFollowing(it)
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -132,13 +170,14 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
             currentSlot()?.measurement?.changeVolume(volume)
         }
 
-        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-            currentSlot()?.let { session.slotFailed(it, VastError.MEDIA_FILE_DISPLAY_PROBLEM) }
-        }
-
         private fun currentSlot(): VastAdSlot? = player?.let { slotAt(it) }?.takeIf { it === session.currentSlot && !it.finished }
 
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            session.currentSlot?.let(::armTimeout)
+        }
+
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            session.currentSlot?.let(::armTimeout)
             if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 session.notePlayback(playWhenReady)
             }
@@ -162,9 +201,9 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         override val wantsPlayback: Boolean
             get() = player?.let { it.playWhenReady && it.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE } ?: false
 
-        override fun skip(slot: VastAdSlot) = settle(slot) { state, group -> state.withSkippedAd(group, slot.index) }
+        override fun skip(slot: VastAdSlot) = settle(slot) { state, group -> state.withSkippedAd(group, slot.mediaIndex) }
 
-        override fun abandon(slot: VastAdSlot) = settle(slot) { state, group -> state.withSkippedAd(group, slot.index) }
+        override fun abandon(slot: VastAdSlot) = settle(slot) { state, group -> state.withSkippedAd(group, slot.mediaIndex) }
 
         override fun pause() {
             player?.pause()
@@ -182,7 +221,13 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     // MARK: - AdsLoader
 
     override fun setPlayer(player: Player?) {
+        (nextPlayer as? ExoPlayer)?.removeAnalyticsListener(bandwidth)
+        nextPlayer?.removeListener(errors)
         nextPlayer = player
+        player?.addListener(errors)
+        if (session.configuration.mediaSelectionPolicy.automaticBandwidthDetection) {
+            (player as? ExoPlayer)?.addAnalyticsListener(bandwidth)
+        }
     }
 
     override fun setSupportedContentTypes(vararg contentTypes: Int) {
@@ -207,6 +252,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         // change, say. The breaks already resolved are the ones to show, from where they were.
         val known = adPlaybackState
         if (adsId == this.adsId && known != null) {
+            playing?.takeIf { !it.finished && !it.rendered }?.let(::armTimeout)
             eventListener.onAdPlaybackState(known)
             sync(naturally = false)
             return
@@ -224,6 +270,9 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
 
     override fun stop(adsMediaSource: AdsMediaSource, eventListener: AdsLoader.EventListener) {
         if (source !== adsMediaSource) return
+        detachedSource = source?.takeIf { session.currentSlot?.finished == false }
+        trackLimits.restore(player)
+        mediaTimeout?.removeCallbacksAndMessages(null)
         (player as? ExoPlayer)?.removeAnalyticsListener(frames)
         player?.removeListener(playerListener)
         session.attach(null)
@@ -233,11 +282,13 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     }
 
     override fun release() {
+        trackLimits.restore(player)
+        mediaTimeout?.removeCallbacksAndMessages(null)
         (player as? ExoPlayer)?.removeAnalyticsListener(frames)
         player?.removeListener(playerListener)
         session.attach(null)
         player = null
-        nextPlayer = null
+        setPlayer(null)
         source = null
         eventListener = null
         reset()
@@ -252,7 +303,9 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         if (source !== adsMediaSource) return
         val slot = slotAt(adGroupIndex, adIndexInAdGroup) ?: return
         val slots = breaks[slot.groupTimeUs] ?: return
-        session.slotFailed(slot, errorFor(exception))
+        if (slot.finished) return
+        if (retry(slot, adGroupIndex, adIndexInAdGroup)) return
+        session.slotFailed(slot, if (session.media.remainingLoadMs(slot) == 0L) VastError.MEDIA_FILE_TIMEOUT else errorFor(exception))
         update { state ->
             val group = groupIndexOf(state, slot.groupTimeUs) ?: return@update state
             var next = state.withAdLoadError(group, adIndexInAdGroup)
@@ -260,14 +313,60 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
             // cannot put a new creative where one has already been tried, so the
             // substitute joins the end of the group instead — the break still has
             // as many ads as the pod asked for.
-            session.substitute(slots.size)?.let { spare ->
+            session.substitute(slots.distinct().size)?.let { spare ->
+                spare.mediaIndex = slots.size
                 spare.groupTimeUs = slot.groupTimeUs
                 slots += spare
-                next = next.withAdCount(group, slots.size).withAvailableAdMediaItem(group, spare.index, mediaItem(spare))
+                next = next.withAdCount(group, slots.size)
             }
-            next
+            publish(next, group, slots, slot.mediaIndex + 1)
         }
         sync(naturally = false)
+    }
+
+    private fun Player.isReleasedPlayer(): Boolean = this is ExoPlayer && isReleased
+
+    private fun restartSource(active: Player, slot: VastAdSlot): Boolean {
+        val mediaSource = source ?: detachedSource ?: return false
+        // Replacing a single ads source is safe only if it is the entire playlist.
+        if (active !is ExoPlayer || active.isReleased || active.mediaItemCount != 1) return false
+        val content = active.currentMediaItem ?: return false
+        if (content != playingContent) return false
+        val owner = adsId
+        val at = active.contentPosition
+        val group = adPlaybackState?.let { groupIndexOf(it, slot.groupTimeUs) } ?: return false
+        if (!retry(slot, group, slot.mediaIndex)) return false
+        // A simple prepare() would retain the failed ad period. Reuse the same source,
+        // adsId, delivery and tracking, returning to the content's original playhead.
+        android.os.Handler(active.applicationLooper).post {
+            if (!canRestart(active, slot, owner, mediaSource, content)) return@post
+            active.setMediaSource(mediaSource, at)
+            active.prepare()
+        }
+        return true
+    }
+
+    private fun canRestart(active: ExoPlayer, slot: VastAdSlot, owner: Any?, expected: AdsMediaSource, content: MediaItem): Boolean {
+        if (nextPlayer !== active || active.isReleased || adsId != owner) return false
+        if (slot.finished || !slot.awaitingReplacement || session.currentSlot !== slot) return false
+        if ((source ?: detachedSource) !== expected || active.currentMediaItem != content) return false
+        return active.mediaItemCount == 1
+    }
+
+    /** A retry keeps the creative's original pod position, tracking engine, measurement and deadline. */
+    private fun retry(slot: VastAdSlot, group: Int, failedIndex: Int): Boolean {
+        val slots = breaks[slot.groupTimeUs] ?: return false
+        if (!slot.retry(failedIndex + 1, session.media.remainingLoadMs(slot))) return false
+        // Already attempted media items are immutable in Media3. Only unadvertised
+        // slots can move. Old callbacks continue to carry the failed physical index.
+        slots.add(slot.mediaIndex, slot)
+        for (index in slot.mediaIndex + 1 until slots.size) slots[index].mediaIndex = index
+        update { state ->
+            val next = state.withAdLoadError(group, failedIndex).withAdCount(group, slots.size)
+            publish(next, group, slots, slot.mediaIndex)
+        }
+        if (session.currentSlot === slot) armTimeout(slot)
+        return true
     }
 
     // MARK: - Breaks on demand
@@ -364,14 +463,33 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     /** A new ad group at [positionUs] holding [slots], recorded as an open break. */
     private fun withBreak(state: AdPlaybackState, positionUs: Long, slots: List<VastAdSlot>): AdPlaybackState {
         val group = (0 until state.adGroupCount).count { state.getAdGroup(it).timeUs < positionUs }
-        var next = state.withNewAdGroup(group, positionUs).withAdCount(group, slots.size)
-        for (slot in slots) {
-            slot.groupTimeUs = positionUs
-            next = next.withAvailableAdMediaItem(group, slot.index, mediaItem(slot))
-        }
+        val next = state.withNewAdGroup(group, positionUs).withAdCount(group, slots.size)
+        for (slot in slots) slot.groupTimeUs = positionUs
         breaks[positionUs] = slots.toMutableList()
         openBreaks += positionUs
+        return publish(next, group, slots, 0)
+    }
+
+    // Hold later slots behind a retryable URL until the first frame. A failed rendition
+    // can then take the next physical period without moving its creative behind the pod.
+    private fun publish(state: AdPlaybackState, group: Int, slots: List<VastAdSlot>, start: Int): AdPlaybackState {
+        var next = state
+        for (index in start until slots.size) {
+            if (next.getAdGroup(group).states[index] != AdPlaybackState.AD_STATE_UNAVAILABLE) return next
+            val slot = slots[index]
+            next = next.withAvailableAdMediaItem(group, index, mediaItem(slot))
+            if (slot.alternatives.isNotEmpty()) break
+        }
         return next
+    }
+
+    private fun publishFollowing(slot: VastAdSlot) {
+        val slots = breaks[slot.groupTimeUs] ?: return
+        if (slot.mediaIndex >= slots.lastIndex) return
+        val state = adPlaybackState ?: return
+        val group = groupIndexOf(state, slot.groupTimeUs) ?: return
+        val next = publish(state, group, slots, slot.mediaIndex + 1)
+        if (next !== state) deliver(next)
     }
 
     // MARK: - The break in progress
@@ -379,23 +497,30 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     private fun attach(player: Player, adsMediaSource: AdsMediaSource, eventListener: AdsLoader.EventListener) {
         (this.player as? ExoPlayer)?.removeAnalyticsListener(frames)
         this.player?.removeListener(playerListener)
+        trackLimits.restore(this.player)
         this.player = player
         this.source = adsMediaSource
+        detachedSource = null
         this.eventListener = eventListener
+        player.surfaceSize.let { session.media.notePlayerSurface(it.width, it.height) }
         player.addListener(playerListener)
         (player as? ExoPlayer)?.addAnalyticsListener(frames)
         session.attach(breakPlayer)
     }
 
     private fun reset() {
+        mediaTimeout?.removeCallbacksAndMessages(null)
+        trackLimits.restore(player)
         resolution?.cancel()
         resolution = null
         adsId = null
+        detachedSource = null
         adPlaybackState = null
         playing?.let { session.closeMeasurement(it) }
         breaks.clear()
         openBreaks.clear()
         playing = null
+        playingContent = null
         hostSpeed = null
         midrollAwaitingSeekUs = null
         pending.clear()
@@ -408,7 +533,9 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
     }
 
     private fun settle(slot: VastAdSlot, change: (AdPlaybackState, Int) -> AdPlaybackState) = update { state ->
-        groupIndexOf(state, slot.groupTimeUs)?.let { change(state, it) } ?: state
+        val group = groupIndexOf(state, slot.groupTimeUs) ?: return@update state
+        val slots = breaks[slot.groupTimeUs] ?: return@update state
+        publish(change(state, group), group, slots, slot.mediaIndex + 1)
     }
 
     private fun deliver(state: AdPlaybackState) {
@@ -426,7 +553,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         val state = adPlaybackState ?: return
         val current = slotAt(player)
         playing?.takeIf { it !== current }?.let { leave(it, state, naturally) }
-        if (current != null && current !== playing) enter(current, player)
+        if (current != null && (current !== playing || current.awaitingReplacement)) enter(current, player)
         playing = current
         closeSettledBreaks(current, player)
         if (current == null) startNextPending()
@@ -434,13 +561,40 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
 
     /** The player moved off [slot]. */
     private fun leave(slot: VastAdSlot, state: AdPlaybackState, naturally: Boolean) {
+        mediaTimeout?.removeCallbacksAndMessages(null)
+        if (slot.awaitingReplacement) {
+            armTimeout(slot)
+            return
+        }
         session.slotLeft(slot, naturally)
         // Played, unless it was already settled some other way — skipped,
         // abandoned, or failed.
         val group = groupIndexOf(state, slot.groupTimeUs) ?: return
-        if (state.getAdGroup(group).states.getOrNull(slot.index) == AdPlaybackState.AD_STATE_AVAILABLE) {
-            deliver(state.withPlayedAd(group, slot.index))
+        if (state.getAdGroup(group).states.getOrNull(slot.mediaIndex) == AdPlaybackState.AD_STATE_AVAILABLE) {
+            val slots = breaks[slot.groupTimeUs] ?: return
+            deliver(publish(state.withPlayedAd(group, slot.mediaIndex), group, slots, slot.mediaIndex + 1))
         }
+    }
+
+    private fun armTimeout(slot: VastAdSlot) {
+        mediaTimeout?.removeCallbacksAndMessages(null)
+        if (slot.finished || slot.rendered || slot.pendingFrame) return
+        val active = player ?: return
+        val wait = session.media.attemptMs(slot, breakPlayer.wantsPlayback) ?: return
+        val index = slot.mediaIndex
+        val handler = clockOf(active).createHandler(active.applicationLooper, null)
+        mediaTimeout = handler
+        handler.postDelayed({
+            if (session.currentSlot === slot && slot.mediaIndex == index) onStartupTimeout(slot, active)
+        }, wait)
+    }
+
+    private fun onStartupTimeout(slot: VastAdSlot, active: Player) {
+        if (slot.finished || slot.rendered || slot.pendingFrame) return
+        if (!breakPlayer.wantsPlayback || active !== player) return
+        if (restartSource(active, slot)) return
+        session.slotFailed(slot, VastError.MEDIA_FILE_TIMEOUT)
+        breakPlayer.abandon(slot)
     }
 
     /** The player moved onto [slot]: the creative plays at 1×, whatever the content was at. */
@@ -449,11 +603,17 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
             hostSpeed = player.playbackParameters.speed
             if (hostSpeed != 1f) player.setPlaybackSpeed(1f)
         }
-        val total = breaks[slot.groupTimeUs]?.size ?: 1
+        playingContent = player.currentMediaItem
+        trackLimits.apply(player, slot)
+        armTimeout(slot)
+        val total = breaks[slot.groupTimeUs]?.distinct()?.size ?: 1
         session.slotStarted(slot, total, VastPlayerClock(player, { slotAt(it) === slot }, clockOf(player)))
         if (player.playbackState == Player.STATE_READY) session.slotPrepared(slot)
         if (player.isCommandAvailable(Player.COMMAND_GET_VOLUME)) slot.measurement?.changeVolume(player.volume)
-        if (slot.pendingFrame) session.firstFrame(slot)
+        if (slot.pendingFrame) {
+            session.firstFrame(slot)
+            publishFollowing(slot)
+        }
     }
 
     /**
@@ -467,6 +627,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
             openBreaks -= positionUs
             hostSpeed?.let { if (it != 1f) player.setPlaybackSpeed(it) }
             hostSpeed = null
+            trackLimits.restore(player)
             session.breakEnded()
         }
     }
@@ -488,6 +649,7 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
         val state = adPlaybackState ?: return null
         if (adGroupIndex !in 0 until state.adGroupCount) return null
         return breaks[state.getAdGroup(adGroupIndex).timeUs]?.getOrNull(adIndexInAdGroup)
+            ?.takeIf { it.mediaIndex == adIndexInAdGroup }
     }
 
     private fun groupIndexOf(state: AdPlaybackState, positionUs: Long): Int? =
@@ -583,3 +745,17 @@ public class VastAdsLoader internal constructor(private val session: VastAdSessi
 @OptIn(UnstableApi::class)
 public fun DefaultMediaSourceFactory.withVastAds(session: VastAdSession): DefaultMediaSourceFactory =
     setLocalAdInsertionComponents({ session.adsLoader }, AdViewProvider { null })
+
+private val RETRYABLE_MEDIA_ERRORS = setOf(
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+)

@@ -12,6 +12,7 @@ internal fun androidEnvironment(context: Context, configuration: VastConfigurati
         transport = transport,
         loader = configuration.loader ?: VastHttpLoader(),
         appBundle = application.packageName,
+        mediaDevice = AndroidMediaDevice(application),
         screenSize = {
             val metrics = application.resources.displayMetrics
             VastMacroExpander.Size(metrics.widthPixels, metrics.heightPixels)

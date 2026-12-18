@@ -81,10 +81,19 @@ requests from retries and local storage. Other beacons may use one file for retr
 A host that counts delivery some other way can construct `VastHttpTransport`
 with no queue, and nothing is stored at all.
 
+## Local media selection
+
+The player can use a recent passive Media3 bandwidth estimate, the device's
+Data Saver setting, decoder availability and surface dimensions to choose a
+rendition. This decision adds no speed-test requests, permissions, persistent
+network history or tracking parameters. The existing player-size macro remains
+available to tags that request it. A fallback can request another media URL from
+the same creative before playback starts.
+
 ## Network security
 
-No cleartext is required. The SDK prefers an `https` rendition whenever a
-response offers one, and the default network security configuration — which
+No cleartext is required. The SDK prefers an `https` rendition for similar
+files of the same format, and the default network security configuration — which
 refuses cleartext from API 28 — needs no change for it. A response that only
 offers `http` URLs will have them refused by the platform unless the host
 allows cleartext for those domains, and that is the host's decision to make.

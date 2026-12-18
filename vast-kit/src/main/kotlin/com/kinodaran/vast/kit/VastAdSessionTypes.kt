@@ -4,6 +4,7 @@ import com.kinodaran.vast.core.VastAd
 import com.kinodaran.vast.core.VastBeacon
 import com.kinodaran.vast.core.VastError
 import com.kinodaran.vast.core.VastMacroValues
+import com.kinodaran.vast.core.VastMediaSelectionPolicy
 import com.kinodaran.vast.core.VastResourceLoader
 
 /** Where a session is, as the host's UI reads it. */
@@ -151,7 +152,45 @@ public data class VastConfiguration(
      * and also often unbiddable; see [VastMacroValues].
      */
     val macroValues: VastMacroValues = VastMacroValues(),
-)
+    /** Media choice, bounded pre-render alternatives and adaptive track preferences. */
+    val mediaSelectionPolicy: VastMediaSelectionPolicy = VastMediaSelectionPolicy(),
+) {
+    // Keep both 0.2.0 overloads visible to Java source. Their defaults also preserve
+    // the masked constructor and copy$default used by already compiled Kotlin callers.
+    public constructor(
+        maxWrapperDepth: Int = 5,
+        wrapperTimeoutSeconds: Double = 5.0,
+        resolutionTimeoutSeconds: Double = 10.0,
+        skipPresentation: VastSkipPresentation = VastSkipPresentation.SDK,
+        clickPresentation: VastClickPresentation = VastClickPresentation.SURFACE,
+        pictureInPicture: VastPictureInPicturePolicy = VastPictureInPicturePolicy.ALLOWED,
+        nowPlaying: VastNowPlayingPolicy = VastNowPlayingPolicy.DESCRIBES_AD,
+        clock: VastClock? = null,
+        transport: VastBeaconTransport? = null,
+        loader: VastResourceLoader? = null,
+        macroValues: VastMacroValues = VastMacroValues(),
+    ) : this(
+        maxWrapperDepth, wrapperTimeoutSeconds, resolutionTimeoutSeconds, skipPresentation, clickPresentation,
+        pictureInPicture, nowPlaying, clock, transport, loader, macroValues, VastMediaSelectionPolicy(),
+    )
+
+    public fun copy(
+        maxWrapperDepth: Int = this.maxWrapperDepth,
+        wrapperTimeoutSeconds: Double = this.wrapperTimeoutSeconds,
+        resolutionTimeoutSeconds: Double = this.resolutionTimeoutSeconds,
+        skipPresentation: VastSkipPresentation = this.skipPresentation,
+        clickPresentation: VastClickPresentation = this.clickPresentation,
+        pictureInPicture: VastPictureInPicturePolicy = this.pictureInPicture,
+        nowPlaying: VastNowPlayingPolicy = this.nowPlaying,
+        clock: VastClock? = this.clock,
+        transport: VastBeaconTransport? = this.transport,
+        loader: VastResourceLoader? = this.loader,
+        macroValues: VastMacroValues = this.macroValues,
+    ): VastConfiguration = VastConfiguration(
+        maxWrapperDepth, wrapperTimeoutSeconds, resolutionTimeoutSeconds, skipPresentation, clickPresentation,
+        pictureInPicture, nowPlaying, clock, transport, loader, macroValues, mediaSelectionPolicy,
+    )
+}
 
 /**
  * What the session did, for a host that wants to know without observing the

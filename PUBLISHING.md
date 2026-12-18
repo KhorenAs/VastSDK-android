@@ -15,12 +15,13 @@ generated from the merged commits.
 
 ## Releasing
 
-1. Set the version in the root `build.gradle.kts`.
+1. Set the version in the root `build.gradle.kts`, `VastVersion.CURRENT`,
+   the demo and the README installation examples. Increment the demo's `versionCode`.
 2. Commit, push, and let CI pass.
 3. Tag and push the tag:
 
    ```bash
-   git tag v0.1.0 && git push origin v0.1.0
+   git tag v0.3.0 && git push origin v0.3.0
    ```
 
 4. On Maven Central, open the deployment in the [Central Portal](https://central.sonatype.com/publishing/deployments)

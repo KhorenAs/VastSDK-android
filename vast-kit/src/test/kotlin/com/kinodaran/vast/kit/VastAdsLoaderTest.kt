@@ -14,6 +14,7 @@ import androidx.media3.common.AdViewProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ads.AdsMediaSource
 import androidx.media3.test.utils.FakeClock
+import androidx.media3.test.utils.FakeVideoRenderer
 import androidx.media3.test.utils.FakeMediaSource
 import androidx.media3.test.utils.FakeMediaSourceFactory
 import androidx.media3.test.utils.FakeTimeline
@@ -32,6 +34,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.kinodaran.vast.core.VastAd
 import com.kinodaran.vast.core.VastBeacon
 import com.kinodaran.vast.core.VastError
+import com.kinodaran.vast.core.VastMediaResolution
+import com.kinodaran.vast.core.VastMediaSelectionPolicy
 import com.kinodaran.vast.core.VastException
 import com.kinodaran.vast.core.VastMacroExpander
 import com.kinodaran.vast.core.VastResourceLoader
@@ -130,6 +134,165 @@ class VastAdsLoaderTest {
 
 
     @Test
+    fun brokenDashAndHlsFallBackToMp4WithoutASecondCreativeOrBeacon() {
+        val dash = "https://cdn.test/asset.mpd"
+        val hls = "https://cdn.test/asset.m3u8"
+        val xml = inLine("adaptive").replace("<MediaFiles>", """<MediaFiles>
+            <MediaFile delivery="streaming" type="application/dash+xml">$dash</MediaFile>
+            <MediaFile delivery="streaming" type="application/x-mpegurl">$hls</MediaFile>""")
+        val session = session(mapOf(TAG to xml))
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        start(session, broken = setOf(dash, hls)) { attempts += it.localConfiguration?.uri.toString() }
+        // The two injected preparation errors are non-fatal Media3 events.
+        TestPlayerRunHelper.run(player).ignoringNonFatalErrors().untilState(Player.STATE_ENDED)
+        assertEquals(listOf(dash, hls, "https://cdn.test/adaptive.mp4"), attempts.toList())
+        assertEquals(listOf("started adaptive 1/1", "finished adaptive Completed", "all finished"), events)
+        assertEquals(listOf("loaded", "impression", "creativeView", "start", "firstQuartile", "midpoint", "thirdQuartile", "complete"), reported)
+    }
+
+    @Test
+    fun aDecoderFailureBeforeRenderingCanUseAnotherFileWithoutRestartingTheCreative() {
+        renderFailure(PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)
+    }
+
+    @Test
+    fun firstSegmentNetworkTimeoutCanUseAnotherFile() {
+        renderFailure(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+    }
+
+    @Test
+    fun aPreparedButStalledFirstSegmentYieldsToTheNextFile() {
+        renderFailure(null)
+    }
+
+    private fun renderFailure(error: Int?) {
+        player.release()
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var failOnce = true
+        player = TestExoPlayerBuilder(context).setClock(clock).setRenderersFactory { handler, video, _, _, _ ->
+            arrayOf(object : FakeVideoRenderer(clock.createHandler(handler.looper, null), video) {
+                override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+                    if (error == null && attempts.size < 2) return
+                    if (error != null && failOnce) {
+                        failOnce = false
+                        throw createRendererException(IllegalStateException("unsupported stream"), null, error)
+                    }
+                    super.render(positionUs, elapsedRealtimeUs)
+                }
+            })
+        }.build()
+        player.setVideoSurface(output)
+        val xml = inLine("movie").replace("<MediaFiles>", """<MediaFiles>
+            <MediaFile type="application/dash+xml">https://cdn.test/broken.mpd</MediaFile>""")
+        val session = session(mapOf(TAG to xml))
+        start(session) { attempts += it.localConfiguration?.uri.toString() }
+        runUntil {
+            player.playbackState == Player.STATE_ENDED || session.state.value is VastAdState.Finished
+        }
+        assertEquals(listOf("https://cdn.test/broken.mpd", "https://cdn.test/movie.mp4"), attempts.toList())
+        assertEquals(listOf("started movie 1/1", "finished movie Completed", "all finished"), events)
+        assertEquals(1, reported.count { it == "impression" })
+        assertEquals(null, player.playerError)
+    }
+
+    @Test
+    fun brokenMp4FallsBackOnlyBeforeTheFirstFrame() {
+        val first = "https://cdn.test/first.mp4"
+        val xml = inLine("movie").replace("<MediaFiles>", """<MediaFiles>
+            <MediaFile delivery="progressive" type="video/mp4" width="1280" height="720">$first</MediaFile>""")
+        val session = session(mapOf(TAG to xml))
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        start(session, broken = setOf(first)) { attempts += it.localConfiguration?.uri.toString() }
+        TestPlayerRunHelper.run(player).ignoringNonFatalErrors().untilState(Player.STATE_ENDED)
+        assertEquals(listOf(first, "https://cdn.test/movie.mp4"), attempts.toList())
+        assertEquals(listOf("started movie 1/1", "finished movie Completed", "all finished"), events)
+        assertEquals(1, reported.count { it == "impression" })
+    }
+
+    @Test
+    fun replacingMediaDoesNotReorderOrRenumberThePod() {
+        val dash = "https://cdn.test/missing.mpd"
+        val first = ad("first", sequence = 1).replace("<MediaFiles>", """<MediaFiles>
+            <MediaFile type="application/dash+xml">$dash</MediaFile>""")
+        val xml = """<VAST version="4.3">$first${ad("second", sequence = 2)}</VAST>"""
+        val session = session(mapOf(TAG to xml))
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        start(session, broken = setOf(dash)) { attempts += it.localConfiguration?.uri.toString() }
+        TestPlayerRunHelper.run(player).ignoringNonFatalErrors().untilState(Player.STATE_ENDED)
+        assertEquals(listOf(dash, "https://cdn.test/first.mp4", "https://cdn.test/second.mp4"), attempts.toList())
+        assertEquals(listOf("started first 1/2", "started second 2/2"), events.filter { it.startsWith("started") })
+        assertEquals(2, reported.count { it == "impression" })
+        assertEquals(2, reported.count { it == "complete" })
+    }
+
+    @Test
+    fun exhaustedFallbackReportsOneErrorAndNoImpression() {
+        val dash = "https://cdn.test/broken.mpd"
+        val hls = "https://cdn.test/broken.m3u8"
+        val xml = inLine("failed").replace("<MediaFiles>", """<MediaFiles>
+            <MediaFile type="application/dash+xml">$dash</MediaFile>
+            <MediaFile type="application/x-mpegurl">$hls</MediaFile>""")
+        val policy = VastMediaSelectionPolicy(maximumFallbackAttempts = 1)
+        val session = session(mapOf(TAG to xml), VastConfiguration(mediaSelectionPolicy = policy))
+        val attempts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        start(session, broken = setOf(dash, hls)) { attempts += it.localConfiguration?.uri.toString() }
+        TestPlayerRunHelper.run(player).ignoringNonFatalErrors().untilState(Player.STATE_ENDED)
+        assertEquals(listOf(dash, hls), attempts.toList())
+        assertEquals(listOf("error 405"), reported)
+        assertEquals(1, events.count { it == "failed failed 405" })
+    }
+
+    @Test
+    fun adaptiveConstraintsPreserveHostLimitsAndRestoreOnExit() {
+        val prior = player.trackSelectionParameters.buildUpon().setMaxVideoBitrate(900_000).build()
+        player.trackSelectionParameters = prior
+        val policy = VastMediaSelectionPolicy(maximumBitrate = 1500, maximumResolution = VastMediaResolution(854, 480))
+        val session = session(mapOf(TAG to inLine("adaptive", mimeType = "application/dash+xml")),
+            VastConfiguration(mediaSelectionPolicy = policy))
+        start(session)
+        runUntil { session.currentSlot != null }
+        assertEquals(900_000, player.trackSelectionParameters.maxVideoBitrate)
+        assertEquals(854, player.trackSelectionParameters.maxVideoWidth)
+        assertEquals(480, player.trackSelectionParameters.maxVideoHeight)
+        TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_ENDED)
+        assertEquals(prior, player.trackSelectionParameters)
+    }
+
+    @Test
+    fun changingAudioDuringAnAdaptiveAdDoesNotCapTheFollowingContent() {
+        val prior = player.trackSelectionParameters
+        startConstrainedAd()
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setPreferredAudioLanguage("hy").build()
+        TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_ENDED)
+        assertEquals(prior.buildUpon().setPreferredAudioLanguage("hy").build(), player.trackSelectionParameters)
+    }
+
+    @Test
+    fun restoreOnlyVideoLimitsTheHostLeftUnchanged() {
+        val prior = player.trackSelectionParameters.buildUpon().setMaxVideoSize(1920, 1080).setMaxVideoBitrate(4_000_000).build()
+        player.trackSelectionParameters = prior
+        startConstrainedAd()
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setMaxVideoSize(640, 480)
+            .setMaxVideoBitrate(800_000)
+            .build()
+        TestPlayerRunHelper.runUntilPlaybackState(player, Player.STATE_ENDED)
+        val expected = prior.buildUpon().setMaxVideoSize(640, 1080).setMaxVideoBitrate(800_000).build()
+        assertEquals(expected, player.trackSelectionParameters)
+    }
+
+    private fun startConstrainedAd() {
+        val policy = VastMediaSelectionPolicy(maximumBitrate = 1500, maximumResolution = VastMediaResolution(854, 480))
+        val session = session(mapOf(TAG to inLine("adaptive", mimeType = "application/dash+xml")),
+            VastConfiguration(mediaSelectionPolicy = policy))
+        start(session)
+        runUntil { session.currentSlot != null }
+        assertEquals(1_500_000, player.trackSelectionParameters.maxVideoBitrate)
+        assertEquals(854, player.trackSelectionParameters.maxVideoWidth)
+        assertEquals(480, player.trackSelectionParameters.maxVideoHeight)
+    }
+
+    @Test
     fun preparationFromAnotherSourceCannotSettleTheCurrentSlot() {
         val session = session(mapOf(TAG to inLine("active")))
         start(session)
@@ -205,6 +368,7 @@ class VastAdsLoaderTest {
         play(session)
 
         assertEquals(listOf("error 403"), reported)
+        assertEquals(VastAdState.Finished(VastAdOutcome.Failed(VastError.NO_SUPPORTED_MEDIA_FILE)), session.state.value)
         assertEquals(listOf("failed flash 403", "all finished"), events)
         assertEquals(Player.STATE_ENDED, player.playbackState)
     }
@@ -576,6 +740,7 @@ class VastAdsLoaderTest {
     private fun start(
         session: VastAdSession,
         tag: Uri = Uri.parse(TAG),
+        broken: Set<String> = emptySet(),
         onAdMediaItem: (MediaItem) -> Unit = {},
     ) {
         session.adsLoader.setPlayer(player)
@@ -584,6 +749,13 @@ class VastAdsLoaderTest {
         val adSource = object : MediaSource.Factory by fake {
             override fun createMediaSource(mediaItem: MediaItem): MediaSource {
                 onAdMediaItem(mediaItem)
+                if (mediaItem.localConfiguration?.uri.toString() in broken) {
+                    return object : FakeMediaSource(null, Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build()) {
+                        override fun maybeThrowSourceInfoRefreshError() {
+                            throw java.io.IOException("missing media")
+                        }
+                    }
+                }
                 // A timeline alone cannot produce a first-frame callback. Supply actual fake video samples.
                 val window = FakeTimeline.TimelineWindowDefinition.Builder().setMediaItem(mediaItem)
                     .setWindowPositionInFirstPeriodUs(0).setDurationUs(10_000_000)
@@ -604,7 +776,7 @@ class VastAdsLoaderTest {
     private fun runUntil(condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000
         while (!condition()) {
-            check(System.currentTimeMillis() < deadline) { "condition never held; reported=$reported events=$events" }
+            check(System.currentTimeMillis() < deadline) { "condition never held; state=${player.playbackState} error=${player.playerError} reported=$reported events=$events" }
             org.robolectric.shadows.ShadowLooper.runMainLooperOneTask()
         }
     }

@@ -37,7 +37,8 @@ class VastMeasurementV1Test {
     private val requests = mutableListOf<String>()
     private val clock = object : VastClock {
         val ticks = MutableSharedFlow<VastTick>(extraBufferCapacity = 100)
-        override fun ticks() = ticks
+        var starts = 0
+        override fun ticks() = ticks.also { starts++ }
         override fun stop() = Unit
     }
     private val adapter = MockMeasurementAdapter()
@@ -86,6 +87,24 @@ class VastMeasurementV1Test {
     }
 
     private fun next(): String = assertNotNull(results.poll(2, TimeUnit.SECONDS)).url
+
+    @Test
+    fun mediaRetryKeepsOneMeasurementAndCannotRestartAfterAFrame() {
+        val slot = creative()
+        slot.alternatives.add(file.copy(url = "https://cdn.test/backup.mp4"))
+        slot.alternatives.add(file.copy(url = "https://cdn.test/last.mp4"))
+        begin(slot, frame = false)
+        assertTrue(slot.retry(1, remainingMs = 1000))
+        begin(slot)
+        assertEquals(2, clock.starts, "a custom clock must resample the new physical media period")
+        assertTrue(!slot.retry(2, remainingMs = 900))
+        for (second in 0..20) tick(second.toDouble())
+        session.slotLeft(slot, naturally = true)
+        assertEquals(1, adapter.events.count { it == "begin" })
+        assertEquals(1, adapter.events.count { it == VastMediaEvent.Loaded })
+        assertEquals(1, adapter.events.count { it == VastMeasurementEvent.Impression })
+        assertEquals(1, adapter.events.count { it == "finish" })
+    }
 
     @Test
     fun semanticEventsAreIndependentOfUrlsAndFollowTheFirstFrame() {

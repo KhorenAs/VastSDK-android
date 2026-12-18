@@ -10,5 +10,5 @@ package com.kinodaran.vast.core
  * player from another when a creative misbehaves.
  */
 public object VastVersion {
-    public const val CURRENT: String = "0.2.0"
+    public const val CURRENT: String = "0.3.0"
 }

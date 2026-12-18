@@ -377,6 +377,15 @@ public final class com/kinodaran/vast/core/VastBeacon$Kind$Viewable : com/kinoda
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class com/kinodaran/vast/core/VastDataSaverMode : java/lang/Enum {
+	public static final field AUTO Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public static final field OFF Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public static final field ON Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public static fun values ()[Lcom/kinodaran/vast/core/VastDataSaverMode;
+}
+
 public final class com/kinodaran/vast/core/VastDocument {
 	public fun <init> (Ljava/lang/String;Ljava/util/List;Ljava/lang/String;)V
 	public final fun component1 ()Ljava/lang/String;
@@ -640,6 +649,8 @@ public final class com/kinodaran/vast/core/VastMacroValues {
 
 public final class com/kinodaran/vast/core/VastMediaFileSelector {
 	public fun <init> ()V
+	public final fun rank (Ljava/util/List;Lcom/kinodaran/vast/core/VastMediaFileSelector$Capabilities;Lcom/kinodaran/vast/core/VastMediaSelectionPolicy;Ljava/lang/Integer;ZLkotlin/jvm/functions/Function1;)Ljava/util/List;
+	public static synthetic fun rank$default (Lcom/kinodaran/vast/core/VastMediaFileSelector;Ljava/util/List;Lcom/kinodaran/vast/core/VastMediaFileSelector$Capabilities;Lcom/kinodaran/vast/core/VastMediaSelectionPolicy;Ljava/lang/Integer;ZLkotlin/jvm/functions/Function1;ILjava/lang/Object;)Ljava/util/List;
 	public final fun select (Ljava/util/List;Lcom/kinodaran/vast/core/VastMediaFileSelector$Capabilities;)Lcom/kinodaran/vast/core/VastAd$MediaFile;
 }
 
@@ -666,6 +677,58 @@ public final class com/kinodaran/vast/core/VastMediaFileSelector$Capabilities {
 
 public final class com/kinodaran/vast/core/VastMediaFileSelector$Capabilities$Companion {
 	public final fun getMEDIA3_DEFAULTS ()Ljava/util/Set;
+}
+
+public final class com/kinodaran/vast/core/VastMediaLimits {
+	public fun <init> (Ljava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;)V
+	public final fun component1 ()Ljava/lang/Integer;
+	public final fun component2 ()Lcom/kinodaran/vast/core/VastMediaResolution;
+	public final fun copy (Ljava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;)Lcom/kinodaran/vast/core/VastMediaLimits;
+	public static synthetic fun copy$default (Lcom/kinodaran/vast/core/VastMediaLimits;Ljava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;ILjava/lang/Object;)Lcom/kinodaran/vast/core/VastMediaLimits;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBitrate ()Ljava/lang/Integer;
+	public final fun getResolution ()Lcom/kinodaran/vast/core/VastMediaResolution;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kinodaran/vast/core/VastMediaResolution {
+	public fun <init> (II)V
+	public final fun component1 ()I
+	public final fun component2 ()I
+	public final fun copy (II)Lcom/kinodaran/vast/core/VastMediaResolution;
+	public static synthetic fun copy$default (Lcom/kinodaran/vast/core/VastMediaResolution;IIILjava/lang/Object;)Lcom/kinodaran/vast/core/VastMediaResolution;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getHeight ()I
+	public final fun getWidth ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kinodaran/vast/core/VastMediaSelectionPolicy {
+	public fun <init> ()V
+	public fun <init> (ZZLjava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;ZILcom/kinodaran/vast/core/VastDataSaverMode;)V
+	public synthetic fun <init> (ZZLjava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;ZILcom/kinodaran/vast/core/VastDataSaverMode;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Z
+	public final fun component2 ()Z
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Lcom/kinodaran/vast/core/VastMediaResolution;
+	public final fun component5 ()Z
+	public final fun component6 ()I
+	public final fun component7 ()Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public final fun copy (ZZLjava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;ZILcom/kinodaran/vast/core/VastDataSaverMode;)Lcom/kinodaran/vast/core/VastMediaSelectionPolicy;
+	public static synthetic fun copy$default (Lcom/kinodaran/vast/core/VastMediaSelectionPolicy;ZZLjava/lang/Integer;Lcom/kinodaran/vast/core/VastMediaResolution;ZILcom/kinodaran/vast/core/VastDataSaverMode;ILjava/lang/Object;)Lcom/kinodaran/vast/core/VastMediaSelectionPolicy;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAutomaticBandwidthDetection ()Z
+	public final fun getDataSaver ()Lcom/kinodaran/vast/core/VastDataSaverMode;
+	public final fun getEnableFallback ()Z
+	public final fun getMaximumBitrate ()Ljava/lang/Integer;
+	public final fun getMaximumFallbackAttempts ()I
+	public final fun getMaximumResolution ()Lcom/kinodaran/vast/core/VastMediaResolution;
+	public final fun getPreferAdaptiveStreaming ()Z
+	public fun hashCode ()I
+	public final fun limits (ZZ)Lcom/kinodaran/vast/core/VastMediaLimits;
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class com/kinodaran/vast/core/VastParser {

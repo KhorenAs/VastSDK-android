@@ -25,8 +25,9 @@ demo          phone and TV app with the Apple demos' scenarios
 
 ### Installing
 
-`vast-compose` includes `vast-kit` and `vast-core`. For 0.2.0 see the
-[measurement and migration guide](MEASUREMENT.md) before upgrading.
+`vast-compose` includes `vast-kit` and `vast-core`. Version 0.3.0 adds
+[media selection and fallback](#media-selection). When upgrading from 0.1.x,
+also read the [measurement and migration guide](MEASUREMENT.md).
 The release workflow targets GitHub Packages and JitPack. Maven Central
 availability depends on the separate publication step.
 
@@ -34,7 +35,7 @@ availability depends on the separate publication step.
 there ([PUBLISHING.md](PUBLISHING.md)):
 
 ```kotlin
-implementation("com.kinodaran.vast:vast-compose:0.2.0")
+implementation("com.kinodaran.vast:vast-compose:0.3.0")
 ```
 
 **GitHub Packages** — the same coordinates. GitHub asks for a token with
@@ -57,7 +58,7 @@ maven("https://maven.pkg.github.com/KhorenAs/VastSDK-android") {
 maven("https://jitpack.io")
 
 // build.gradle.kts
-implementation("com.github.KhorenAs.VastSDK-android:vast-compose:v0.2.0")
+implementation("com.github.KhorenAs.VastSDK-android:vast-compose:v0.3.0")
 ```
 
 Requirements: Android 7.0 (API 24) · Media3 1.11 · Jetpack Compose · Kotlin 2.4.
@@ -115,6 +116,70 @@ the break on screen when one is. Several asked for at once play in order;
 resumes from there. Content the player cannot seek in — a live stream without a
 window — holds an inserted break until the viewer next seeks, which is Media3's
 rule.
+
+## Media selection
+
+Existing host calls continue to work without configuration. The default policy
+tries a supported DASH manifest, then HLS, then a progressive MP4. It can use
+other supported video containers if needed. The following example sets the
+optional limits for one session.
+
+```kotlin
+import com.kinodaran.vast.core.VastDataSaverMode
+import com.kinodaran.vast.core.VastMediaResolution
+import com.kinodaran.vast.core.VastMediaSelectionPolicy
+import com.kinodaran.vast.kit.VastAdSession
+import com.kinodaran.vast.kit.VastConfiguration
+
+val policy = VastMediaSelectionPolicy(
+    preferAdaptiveStreaming = true,
+    automaticBandwidthDetection = true,
+    maximumBitrate = 3000, // kbps, default null
+    maximumResolution = VastMediaResolution(1920, 1080), // pixels, default null
+    enableFallback = true,
+    maximumFallbackAttempts = 2,
+    dataSaver = VastDataSaverMode.AUTO,
+)
+val session = VastAdSession(context, VastConfiguration(mediaSelectionPolicy = policy))
+```
+
+For an inline player, call `session.noteSurfaceSize(widthPx, heightPx, density)`
+with its actual laid-out bounds before `prepare()` and on resize. Compose also
+updates the session when its surface is laid out. Selection uses the reported
+pixels, then a known player surface, then display metrics or a final 1280×720
+fallback. Density converts skip-control bounds to dp. Media selection uses pixels.
+
+- Setting `preferAdaptiveStreaming = false` puts MP4 first. Each format gets
+  one initial choice before repeated formats. The selector ranks by pixel
+  fit and aspect ratio, prefers HTTPS for similar renditions and preserves
+  response order for ties. The device filters declared video codecs when it
+  can identify them and enumerate decoders. Missing metadata stays eligible.
+- Automatic detection uses 80% of a recent passive Media3 transfer estimate
+  from this player. It expires after 30 seconds and never sends speed probes.
+  Without a sample, pixel fit and configured limits still apply.
+- `AUTO` uses Android Data Saver when available. `ON` always prefers up to
+  1,500 kbps and 854×480 pixels, or 480×854 in portrait. `OFF` disables this
+  preference. A single playable file may exceed a soft preference.
+- Explicit maxima exclude progressive files with a known size or declared
+  bitrate above them. Adaptive manifest metadata can describe many variants,
+  so track limits are applied through Media3 during the ad. Selection depends
+  on the available tracks and player support. Stricter host limits remain in
+  effect. At the end of the break, the SDK restores each limit it applied and
+  preserves any track preferences the host changed during the ad.
+- The default allows two additional distinct URLs within the same creative.
+  The first attempt shares `resolutionTimeoutSeconds` (10 seconds by default)
+  with wrapper resolution and remaining candidates. Zero disables that budget.
+  An alternative keeps the same pod position, tracking engine and measurement
+  session. No file switch occurs after a rendered frame or an impression.
+  User pauses and playback holds suspend the startup budget. The normal stall
+  watchdog still applies during playback.
+- A prepare error can advance within the existing ad group. A fatal pre-frame
+  decoder or network error, or a stalled first segment, can require preparing
+  the ads source again. The SDK only does this for a single-item ExoPlayer,
+  while the same player, source and content are still attached or recoverable.
+  This protects a host playlist from being replaced. A host handling
+  `onPlayerError` should allow the loader's queued recovery to run before
+  tearing down the player, and check for a remaining player error.
 
 ## The ad UI
 

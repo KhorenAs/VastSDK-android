@@ -43,67 +43,105 @@ public class VastMediaFileSelector {
     }
 
     /** @throws VastException with [VastError.NO_SUPPORTED_MEDIA_FILE] (403) when nothing is playable. */
-    public fun select(files: List<VastAd.MediaFile>, capabilities: Capabilities): VastAd.MediaFile {
-        val eligible = files.filter { playable(it, capabilities) }
-        if (eligible.isEmpty()) throw VastException(VastError.NO_SUPPORTED_MEDIA_FILE)
-        // The first of equal costs wins, so the response's own order decides a tie.
-        return eligible.minBy { cost(it, capabilities) }
-    }
-
-    private fun playable(file: VastAd.MediaFile, capabilities: Capabilities): Boolean {
-        if (file.mimeType.lowercase() !in capabilities.supportedMimeTypes) return false
-        if (file.delivery == VastAd.Delivery.STREAMING && !capabilities.supportsStreaming) return false
-        return true
-    }
+    public fun select(files: List<VastAd.MediaFile>, capabilities: Capabilities): VastAd.MediaFile =
+        rank(files, capabilities).first()
 
     /**
-     * Lower is better. Resolution dominates because upscaling a small creative is
-     * the most visible defect; bitrate breaks ties.
+     * Ordered distinct alternatives for one creative. Give each transport one chance before
+     * repeating it, so a list of near-identical manifests cannot hide the progressive fallback.
+     * [measuredKbps] must come from actual transfers. No bandwidth probe is required.
      */
-    private fun cost(file: VastAd.MediaFile, capabilities: Capabilities): Double {
-        var score = 0.0
+    public fun rank(
+        files: List<VastAd.MediaFile>,
+        capabilities: Capabilities,
+        policy: VastMediaSelectionPolicy = VastMediaSelectionPolicy(),
+        measuredKbps: Int? = null,
+        systemDataSaver: Boolean = false,
+        decodable: (VastAd.MediaFile) -> Boolean = { true },
+    ): List<VastAd.MediaFile> {
+        val limits = policy.limits(capabilities.height > capabilities.width, systemDataSaver)
+        val available = measuredKbps?.takeIf { it > 0 && policy.automaticBandwidthDetection }
+            ?.let { max(1, (it * BANDWIDTH_HEADROOM).toInt()) }
+        val ceiling = listOfNotNull(capabilities.preferredBitrate, limits.bitrate, available).minOrNull()
+        val target = capabilities.copy(
+            width = minOf(capabilities.width, limits.resolution?.width ?: Int.MAX_VALUE),
+            height = minOf(capabilities.height, limits.resolution?.height ?: Int.MAX_VALUE),
+            preferredBitrate = ceiling,
+        )
+        val ordered = files.map(::normalize).filter { playable(it, capabilities, policy) && decodable(it) }
+            .sortedWith(compareBy({ priority(it, policy) }, { cost(it, target) }))
+            .distinctBy { it.url }
+        if (ordered.isEmpty()) throw VastException(VastError.NO_SUPPORTED_MEDIA_FILE)
+        val firstChoices = ordered.distinctBy { priority(it, policy) }
+        return (firstChoices + ordered).distinctBy { it.url }
+    }
 
+    /** Some ad servers put the codec list in the type parameter rather than in the codec attribute. */
+    private fun normalize(file: VastAd.MediaFile): VastAd.MediaFile {
+        val type = file.mimeType.substringBefore(';').trim().lowercase()
+        if (type == file.mimeType) return file
+        val codec = file.codec?.takeIf { it.isNotBlank() } ?: file.mimeType.split(';').drop(1)
+            .firstOrNull { it.substringBefore('=').trim().equals("codecs", ignoreCase = true) }
+            ?.substringAfter('=', "")?.trim()?.trim('"', '\'')?.takeIf { it.isNotEmpty() }
+        return file.copy(mimeType = type, codec = codec)
+    }
+
+    private fun priority(file: VastAd.MediaFile, policy: VastMediaSelectionPolicy): Int {
+        val adaptive = policy.preferAdaptiveStreaming
+        return when (file.mimeType.lowercase()) {
+            "application/dash+xml" -> if (adaptive) 0 else 1
+            "application/x-mpegurl", "application/vnd.apple.mpegurl" -> if (adaptive) 1 else 2
+            "video/mp4", "video/x-m4v" -> if (adaptive) 2 else 0
+            else -> OTHER_VIDEO
+        }
+    }
+
+    private fun playable(file: VastAd.MediaFile, capabilities: Capabilities, policy: VastMediaSelectionPolicy): Boolean {
+        val mime = file.mimeType.lowercase()
+        if (file.url.isBlank() || mime !in capabilities.supportedMimeTypes) return false
+        val manifest = mime in MANIFEST_TYPES
+        if (!capabilities.supportsStreaming && (manifest || file.delivery == VastAd.Delivery.STREAMING)) return false
+        return manifest || withinLimits(file, policy)
+    }
+
+    private fun withinLimits(file: VastAd.MediaFile, policy: VastMediaSelectionPolicy): Boolean {
+        val limit = policy.maximumResolution
+        if (limit != null && ((file.width ?: 0) > limit.width || (file.height ?: 0) > limit.height)) return false
+        val maxRate = policy.maximumBitrate ?: return true
+        return listOfNotNull(file.bitrate, file.minBitrate, file.maxBitrate).none { it > maxRate }
+    }
+
+    private fun cost(file: VastAd.MediaFile, capabilities: Capabilities): Double {
         val width = file.width?.takeIf { it > 0 }
         val height = file.height?.takeIf { it > 0 }
-        if (width != null && height != null) {
-            val widthRatio = width.toDouble() / max(capabilities.width, 1)
-            val heightRatio = height.toDouble() / max(capabilities.height, 1)
-            val ratio = max(widthRatio, heightRatio)
-            // Being too small is penalised roughly twice as hard as being too large,
-            // since the player can downscale cleanly but not invent detail.
-            score += if (ratio >= 1) ratio - 1 else (1 - ratio) * 2
+        var score = if (width != null && height != null) {
+            val w = width.toDouble() / max(capabilities.width, 1)
+            val h = height.toDouble() / max(capabilities.height, 1)
+            val fit = max(w, h)
+            val quality = if (fit >= 1) fit - 1 else (1 - fit) * 2
+            // Two videos with the same long edge can leave very different areas unfilled.
+            quality + (1 - minOf(w, h) / fit)
         } else {
-            // Undeclared dimensions are common and are not disqualifying, but a file
-            // that states its size is a safer pick when one exists.
-            score += UNDECLARED_SIZE_COST
+            UNDECLARED_SIZE_COST
         }
-
-        // Android refuses cleartext by default from API 28, and a response offering
-        // both renditions would otherwise have the http one chosen and then fail as
-        // a media error. Small, so it only decides between otherwise equal files.
         if (!file.url.startsWith("https:", ignoreCase = true)) score += CLEARTEXT_COST
-
         val ceiling = capabilities.preferredBitrate
         val bitrate = effectiveBitrate(file)
-        if (ceiling != null && bitrate != null) {
-            val ratio = bitrate.toDouble() / max(ceiling, 1)
-            score += if (ratio > 1) ratio - 1 else 0.0
-        }
+        if (ceiling != null && bitrate != null) score += max(0.0, bitrate.toDouble() / max(ceiling, 1) - 1) * 2
         return score
     }
 
-    /** VAST 4 lets a file declare a range instead of a single bitrate. */
     private fun effectiveBitrate(file: VastAd.MediaFile): Int? {
-        file.bitrate?.let { return it }
-        val minimum = file.minBitrate
-        val maximum = file.maxBitrate
+        file.bitrate?.takeIf { it > 0 }?.let { return it }
+        val minimum = file.minBitrate?.takeIf { it > 0 }
+        val maximum = file.maxBitrate?.takeIf { it > 0 }
         if (minimum == null || maximum == null) return minimum ?: maximum
-        return (minimum + maximum) / 2
+        return ((minimum.toLong() + maximum) / 2).toInt()
     }
 }
 
-/** What a file that does not state its size gives up to one that does. */
+private val MANIFEST_TYPES = setOf("application/dash+xml", "application/x-mpegurl", "application/vnd.apple.mpegurl")
+private const val OTHER_VIDEO = 3
+private const val BANDWIDTH_HEADROOM = 0.8
 private const val UNDECLARED_SIZE_COST = 0.5
-
-/** What an `http` rendition gives up to an `https` one: enough to decide a tie, no more. */
 private const val CLEARTEXT_COST = 0.25
